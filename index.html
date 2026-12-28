@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Skyscraper — 経路設計と不動産価値</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top HUD Bar (compact architectural header) -->
+    <header class="hud-bar" role="banner">
+      <div class="hud-group hud-clock-group">
+        <div class="clock-face" aria-label="ゲーム内時刻">
+          <span id="hud-day" class="hud-sub">第1期</span>
+          <span id="hud-clock" class="hud-num hud-time">07:50</span>
+        </div>
+        <div class="speed-controls" role="group" aria-label="再生速度">
+          <button class="speed-btn" data-speed="0" title="一時停止 (Space)">⏸</button>
+          <button class="speed-btn active" data-speed="1" title="通常 (1)">1x</button>
+          <button class="speed-btn" data-speed="3" title="3倍速 (2)">3x</button>
+          <button class="speed-btn" data-speed="10" title="10倍速 (3)">10x</button>
+          <button class="speed-btn" data-speed="25" title="超高速 (4)">25x</button>
+        </div>
+      </div>
+
+      <div class="hud-group hud-metrics">
+        <div class="metric-item">
+          <span class="metric-label">星ランク</span>
+          <span id="hud-stars" class="metric-val hud-stars">★★☆☆</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">入居 / 需要枠</span>
+          <span id="hud-pop" class="metric-val hud-num">0 / 0</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">手元資金</span>
+          <span id="hud-cash" class="metric-val hud-num">¥0</span>
+        </div>
+        <div class="metric-item metric-primary">
+          <span class="metric-label">ビル不動産価値 (NOI)</span>
+          <span id="hud-value" class="metric-val hud-num">¥0</span>
+        </div>
+      </div>
+
+      <div class="hud-group hud-actions">
+        <select id="preset-select" aria-label="初期ビル切替" class="compact-select">
+          <option value="sample21">21F サンプルビル</option>
+          <option value="starter">1F から新規作成</option>
+        </select>
+        <button id="btn-reset" class="action-btn" title="選択したプリセットで最初からやり直す">切替</button>
+        <span class="bar-sep"></span>
+        <button id="btn-save-local" class="action-btn" title="ブラウザへ即保存">保存</button>
+        <button id="btn-load-local" class="action-btn" title="ブラウザから読込">読込</button>
+        <button id="btn-export-json" class="action-btn" title="JSONファイルへ書き出し">JSON書出</button>
+        <button id="btn-import-json" class="action-btn" title="JSONファイルから読み込み">JSON読込</button>
+        <input id="file-import" type="file" accept="application/json,.json" hidden />
+      </div>
+    </header>
+
+    <!-- Non-blocking status / warning banner -->
+    <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Build Dock (tactile architectural tool palette) -->
+      <aside class="tool-dock" aria-label="建築・操作ツール">
+        <div class="dock-section">
+          <div class="dock-title">操作</div>
+          <div class="tool-grid">
+            <button class="tool-btn active" data-tool="inspect"><span>点検</span><small>選択</small></button>
+            <button class="tool-btn tool-danger" data-tool="demolish"><span>撤去</span><small>削除</small></button>
+          </div>
+        </div>
+
+        <div class="dock-section">
+          <div class="dock-title">区画（賃貸・宿泊・分譲）</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="lobby"><span>ロビー</span><small>1/9/15/21F</small></button>
+            <button class="tool-btn" data-tool="office"><span>オフィス</span><small>賃料</small></button>
+            <button class="tool-btn" data-tool="shop"><span>ショップ</span><small>実入店</small></button>
+            <button class="tool-btn" data-tool="hotel"><span>ホテル</span><small>宿泊</small></button>
+            <button class="tool-btn" data-tool="condo"><span>分譲住居</span><small>売買</small></button>
+            <button class="tool-btn" data-tool="security"><span>警備室</span><small>治安</small></button>
+          </div>
+
+          <div id="unit-options" class="unit-options hidden">
+            <div class="opt-row">
+              <span class="opt-label">サイズ</span>
+              <div class="seg-group" id="size-group">
+                <button class="seg-btn" data-size="S">S</button>
+                <button class="seg-btn active" data-size="M">M</button>
+                <button class="seg-btn" data-size="L">L</button>
+              </div>
+            </div>
+            <div class="opt-row">
+              <span class="opt-label">グレード</span>
+              <div class="seg-group" id="grade-group">
+                <button class="seg-btn active" data-grade="std">標準</button>
+                <button class="seg-btn" data-grade="high">上級</button>
+                <button class="seg-btn" data-grade="lux">最高級</button>
+              </div>
+            </div>
+            <div id="build-cost-preview" class="cost-preview">建設費: —</div>
+          </div>
+        </div>
+
+        <div class="dock-section">
+          <div class="dock-title">縦移動（Esc ＞ EV ＞ 階段）</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="evPass"><span>標準EV</span><small>定員16</small></button>
+            <button class="tool-btn" data-tool="evSvc"><span>業務EV</span><small>台車専用</small></button>
+            <button class="tool-btn" data-tool="stairs"><span>階段</span><small>双方向</small></button>
+            <button class="tool-btn" data-tool="escUp"><span>Esc ▲</span><small>上り専用</small></button>
+            <button class="tool-btn" data-tool="escDown"><span>Esc ▼</span><small>下り専用</small></button>
+          </div>
+        </div>
+
+        <div class="dock-section">
+          <div class="dock-title">EV停車階プリセット（2基）</div>
+          <div class="seg-group full-width">
+            <button class="seg-btn" data-evpreset="A" title="1-9F / 9-21F">A 中層乗換</button>
+            <button class="seg-btn" data-evpreset="B" title="1-9F / 1-21F">B 直通分離</button>
+            <button class="seg-btn" data-evpreset="C" title="両方 1-9-21F">C 全階停車</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Hero Building Cutaway Canvas -->
+      <main class="canvas-stage" aria-label="ビル断面ビュー">
+        <canvas id="tower-canvas"></canvas>
+        <div class="canvas-hint" id="canvas-hint">
+          クリック: 点検 / 設置 ・ ホイール/ドラッグ: 上下スクロール ・ Space: 一時停止
+        </div>
+      </main>
+
+      <!-- Right Inspector & Building Diagnostics Drawer -->
+      <aside class="inspector-pane" aria-label="点検・診断パネル">
+        <div class="pane-tabs" role="tablist">
+          <button class="pane-tab active" data-tab="inspect" role="tab">選択中</button>
+          <button class="pane-tab" data-tab="summary" role="tab">経営・診断</button>
+          <button class="pane-tab" data-tab="log" role="tab">履歴</button>
+        </div>
+
+        <div id="tab-inspect" class="pane-body">
+          <div class="empty-hint">
+            ビル内の区画・EV・階段をクリックすると、ストレス内訳・価格補正・停車階設定を確認できます。
+          </div>
+        </div>
+
+        <div id="tab-summary" class="pane-body hidden"></div>
+
+        <div id="tab-log" class="pane-body hidden"></div>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

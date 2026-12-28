@@ -1,0 +1,17 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local agent / tool session files
+.claude/
+.vscode/
+
+# Dependencies & logs
+node_modules/
+*.log
+*.tmp
+
+# Binary assets
+*.bin

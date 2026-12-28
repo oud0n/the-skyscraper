@@ -1,0 +1,624 @@
+/**
+ * Original 2D Architectural Cutaway Canvas Renderer.
+ * Features time-of-day sky lighting, glowing windows at dusk/night, miniature interiors,
+ * live elevator cars, animated escalators, and role-coded people silhouettes.
+ */
+
+import {
+  GRADE_PARAMS,
+  GRID_WIDTH_CELLS,
+  LOBBY_FLOORS,
+  MAX_FLOOR,
+  USE_DEFS,
+} from './constants.js';
+import { unitWidthCells } from './valuation.js';
+
+export class TowerRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.cellW = 19;
+    this.floorH = 34;
+    this.rulerW = 42;
+    this.groundPad = 44;
+    this.scrollY = 0; // pixels scrolled up from bottom (0 = ground at bottom)
+    this.animTime = 0;
+  }
+
+  resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width));
+    const h = Math.max(240, Math.floor(rect.height));
+    if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
+      this.canvas.width = Math.floor(w * dpr);
+      this.canvas.height = Math.floor(h * dpr);
+    }
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.viewW = w;
+    this.viewH = h;
+    // Adapt cellW smoothly to fit 48 cells comfortably
+    const usableW = w - this.rulerW - 24;
+    this.cellW = Math.max(13, Math.min(24, Math.floor(usableW / GRID_WIDTH_CELLS)));
+    this.originX = this.rulerW + Math.max(8, Math.floor((usableW - this.cellW * GRID_WIDTH_CELLS) / 2));
+    this.clampScroll();
+  }
+
+  getMaxScroll() {
+    const totalH = MAX_FLOOR * this.floorH + this.groundPad + 48;
+    return Math.max(0, totalH - (this.viewH || 600));
+  }
+
+  clampScroll() {
+    this.scrollY = Math.max(0, Math.min(this.getMaxScroll(), this.scrollY));
+  }
+
+  floorToBottomY(floor) {
+    // Ground line (bottom of 1F) sits at viewH - groundPad + scrollY
+    const groundY = this.viewH - this.groundPad + this.scrollY;
+    return groundY - (floor - 1) * this.floorH;
+  }
+
+  floorToTopY(floor) {
+    return this.floorToBottomY(floor) - this.floorH;
+  }
+
+  cellToX(cell) {
+    return this.originX + cell * this.cellW;
+  }
+
+  screenToGrid(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cell = Math.floor((sx - this.originX) / this.cellW);
+    const groundY = this.viewH - this.groundPad + this.scrollY;
+    const floor = Math.floor((groundY - sy) / this.floorH) + 1;
+    return { cell, floor, sx, sy };
+  }
+
+  // --- Time-of-day sky & ambient lighting ---
+
+  _skyPalette(timeSec) {
+    const hr = timeSec / 3600;
+    if (hr < 8.0) {
+      return { top: '#2b4770', bot: '#d9a88e', nightFactor: 0.35, skyline: '#354866' };
+    }
+    if (hr < 15.8) {
+      return { top: '#4a85b8', bot: '#cbe2f2', nightFactor: 0.0, skyline: '#7ea2be' };
+    }
+    if (hr < 18.5) {
+      const f = (hr - 15.8) / 2.7;
+      return {
+        top: f < 0.5 ? '#486b99' : '#2a3759',
+        bot: f < 0.5 ? '#e4a472' : '#c46c59',
+        nightFactor: 0.25 + f * 0.55,
+        skyline: '#3a3b55',
+      };
+    }
+    return { top: '#131a2e', bot: '#263452', nightFactor: 0.92, skyline: '#1a2236' };
+  }
+
+  render(world, uiState, dtRealSec = 0.016) {
+    this.animTime += dtRealSec;
+    this.resize();
+    const ctx = this.ctx;
+    const sky = this._skyPalette(world.timeSec);
+
+    // 1. Sky gradient
+    const grad = ctx.createLinearGradient(0, 0, 0, this.viewH);
+    grad.addColorStop(0, sky.top);
+    grad.addColorStop(1, sky.bot);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+    // 2. Subtle architectural clouds / stars & distant city silhouette
+    this._drawBackground(ctx, sky, world.timeSec);
+
+    // 3. Ground & Streetscape
+    const groundY = this.floorToBottomY(1);
+    if (groundY < this.viewH + 60) {
+      ctx.fillStyle = sky.nightFactor > 0.5 ? '#262b35' : '#6c737f';
+      ctx.fillRect(0, groundY, this.viewW, this.viewH - groundY + 60);
+      ctx.fillStyle = sky.nightFactor > 0.5 ? '#353c48' : '#8b929e';
+      ctx.fillRect(0, groundY, this.viewW, 5);
+      // Subtle avenue trees flanking tower
+      this._drawStreetTree(ctx, this.originX - 16, groundY, sky.nightFactor);
+      this._drawStreetTree(ctx, this.originX + GRID_WIDTH_CELLS * this.cellW + 16, groundY, sky.nightFactor);
+    }
+
+    // 4. Floor ruler & subtle sky-lobby guide lines
+    this._drawRuler(ctx, sky);
+
+    // 5. Floor slabs & Lobbies
+    this._drawSlabsAndLobbies(ctx, world, sky);
+
+    // 6. Units (original procedural cutaway rooms!)
+    for (const u of world.units) {
+      const isSelected = uiState.selected?.kind === 'unit' && uiState.selected.id === u.id;
+      this._drawUnit(ctx, u, sky, isSelected);
+    }
+
+    // 7. Stairs & Escalators
+    for (const lk of world.links) {
+      const isSelected = uiState.selected?.kind === 'link' && uiState.selected.id === lk.id;
+      this._drawLink(ctx, lk, isSelected);
+    }
+
+    // 8. Elevator Shafts, Stop LEDs, Queues, & Moving Cars
+    for (const sh of world.shafts) {
+      const isSelected = uiState.selected?.kind === 'shaft' && uiState.selected.id === sh.id;
+      this._drawShaft(ctx, sh, isSelected);
+    }
+
+    // 9. Miniature People (walking, queuing, riding stairs/escalators)
+    this._drawAgents(ctx, world.agents);
+
+    // 10. Placement hover ghost
+    if (uiState.hover && uiState.tool !== 'inspect') {
+      this._drawHoverGhost(ctx, uiState);
+    }
+  }
+
+  _drawBackground(ctx, sky, timeSec) {
+    const groundY = this.floorToBottomY(1);
+    // Subtle clouds in daytime, soft stars at night
+    if (sky.nightFactor < 0.5) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+      const drift = (timeSec * 0.004) % (this.viewW + 200);
+      for (let i = 0; i < 4; i += 1) {
+        const cx = ((i * 290 + drift) % (this.viewW + 220)) - 110;
+        const cy = 50 + (i % 3) * 68;
+        ctx.beginPath();
+        ctx.roundRect(cx, cy, 92 + (i % 2) * 36, 16, 8);
+        ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = 'rgba(235, 242, 255, 0.5)';
+      for (let i = 0; i < 28; i += 1) {
+        const sx = ((i * 97 + 41) % Math.max(100, this.viewW));
+        const sy = ((i * 53 + 17) % Math.max(100, Math.min(this.viewH * 0.65, groundY)));
+        ctx.fillRect(sx, sy, 1.5, 1.5);
+      }
+    }
+
+    // Distant urban skyline silhouette
+    ctx.fillStyle = sky.skyline;
+    ctx.globalAlpha = 0.45;
+    const bldgs = [
+      [0.02, 0.07, 130], [0.10, 0.06, 195], [0.17, 0.08, 110],
+      [0.75, 0.07, 165], [0.83, 0.08, 220], [0.92, 0.07, 140],
+    ];
+    for (const [xf, wf, h] of bldgs) {
+      const bx = this.viewW * xf;
+      const bw = this.viewW * wf;
+      ctx.fillRect(bx, groundY - h, bw, h);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  _drawStreetTree(ctx, x, groundY, nightFactor) {
+    ctx.fillStyle = '#5c4b3c';
+    ctx.fillRect(x - 2, groundY - 12, 4, 12);
+    ctx.fillStyle = nightFactor > 0.5 ? '#264638' : '#4a7c59';
+    ctx.beginPath();
+    ctx.arc(x, groundY - 18, 9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  _drawRuler(ctx, sky) {
+    ctx.fillStyle = sky.nightFactor > 0.5 ? 'rgba(20, 24, 34, 0.72)' : 'rgba(236, 237, 241, 0.75)';
+    ctx.fillRect(0, 0, this.rulerW, this.viewH);
+    ctx.strokeStyle = 'rgba(130, 140, 160, 0.35)';
+    ctx.beginPath();
+    ctx.moveTo(this.rulerW, 0);
+    ctx.lineTo(this.rulerW, this.viewH);
+    ctx.stroke();
+
+    ctx.font = '600 10px -apple-system, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let fl = 1; fl <= MAX_FLOOR; fl += 1) {
+      const yTop = this.floorToTopY(fl);
+      if (yTop > this.viewH || yTop + this.floorH < 0) continue;
+      const isLobbyFl = LOBBY_FLOORS.has(fl);
+      ctx.fillStyle = isLobbyFl
+        ? (sky.nightFactor > 0.5 ? '#86bac8' : '#2b5868')
+        : (sky.nightFactor > 0.5 ? '#96a0b5' : '#565a69');
+      ctx.fillText(`${fl}F`, this.rulerW - 6, yTop + this.floorH / 2);
+
+      // Faint grid guide for sky-lobby floors
+      if (isLobbyFl) {
+        ctx.strokeStyle = 'rgba(134, 186, 200, 0.22)';
+        ctx.beginPath();
+        ctx.moveTo(this.originX, yTop + this.floorH);
+        ctx.lineTo(this.originX + GRID_WIDTH_CELLS * this.cellW, yTop + this.floorH);
+        ctx.stroke();
+      }
+    }
+  }
+
+  _drawSlabsAndLobbies(ctx, world, sky) {
+    for (let fl = 1; fl <= MAX_FLOOR; fl += 1) {
+      const slab = world.floors[fl];
+      if (!slab || slab.size === 0) continue;
+      const yTop = this.floorToTopY(fl);
+      if (yTop > this.viewH + 20 || yTop + this.floorH < -20) continue;
+
+      const sorted = Array.from(slab).sort((a, b) => a - b);
+      // Merge contiguous spans
+      let start = sorted[0];
+      let prev = sorted[0];
+      const spans = [];
+      for (let i = 1; i < sorted.length; i += 1) {
+        if (sorted[i] !== prev + 1) {
+          spans.push([start, prev]);
+          start = sorted[i];
+        }
+        prev = sorted[i];
+      }
+      spans.push([start, prev]);
+
+      for (const [s, e] of spans) {
+        const rx = this.cellToX(s);
+        const rw = (e - s + 1) * this.cellW;
+        // Interior corridor backdrop
+        ctx.fillStyle = sky.nightFactor > 0.5 ? '#262b38' : '#dcdde2';
+        ctx.fillRect(rx, yTop + 3, rw, this.floorH - 5);
+        // Subtle architectural ceiling + structural slab floor
+        ctx.fillStyle = '#474e5d';
+        ctx.fillRect(rx, yTop, rw, 3);
+        ctx.fillStyle = '#333946';
+        ctx.fillRect(rx, yTop + this.floorH - 3, rw, 3);
+      }
+
+      // Draw lobby glass & marble finish on lobby cells
+      const lob = world.lobbies[fl];
+      if (lob && lob.length > 0) {
+        const minL = Math.min(...lob);
+        const maxL = Math.max(...lob);
+        const lx = this.cellToX(minL);
+        const lw = (maxL - minL + 1) * this.cellW;
+        ctx.fillStyle = sky.nightFactor > 0.5 ? '#344157' : '#e6eff3';
+        ctx.fillRect(lx, yTop + 3, lw, this.floorH - 6);
+        // Vertical glass curtain mullions
+        ctx.strokeStyle = sky.nightFactor > 0.5 ? 'rgba(150,190,215,0.28)' : 'rgba(65,105,125,0.25)';
+        ctx.lineWidth = 1;
+        for (let cx = minL; cx <= maxL + 1; cx += 2) {
+          const mx = this.cellToX(cx);
+          ctx.beginPath();
+          ctx.moveTo(mx, yTop + 3);
+          ctx.lineTo(mx, yTop + this.floorH - 3);
+          ctx.stroke();
+        }
+        // Polished marble floor band
+        ctx.fillStyle = sky.nightFactor > 0.5 ? '#55657d' : '#b7c7d1';
+        ctx.fillRect(lx, yTop + this.floorH - 6, lw, 3);
+        // Subtle lobby label
+        ctx.fillStyle = sky.nightFactor > 0.5 ? '#b9d9e6' : '#335a68';
+        ctx.font = '600 9px -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(fl === 1 ? '1F ENTRANCE LOBBY' : `${fl}F SKY LOBBY`, lx + 6, yTop + 11);
+      }
+    }
+  }
+
+  _drawUnit(ctx, u, sky, isSelected) {
+    const wCells = unitWidthCells(u.use, u.size);
+    const rx = this.cellToX(u.x) + 1;
+    const ry = this.floorToTopY(u.floor) + 3;
+    const rw = wCells * this.cellW - 2;
+    const rh = this.floorH - 6;
+    if (ry > this.viewH + 20 || ry + rh < -20) return;
+
+    const lit = u.occupied && u.crimeDamagedQ === 0;
+    const night = sky.nightFactor;
+
+    // 1. Interior wall base color (distinct per use & occupied state)
+    const wallMap = {
+      office:   lit ? (night > 0.5 ? '#48596e' : '#dbe5ef') : '#5d6370',
+      shop:     lit ? (night > 0.5 ? '#6e523a' : '#f4e6d2') : '#665f5a',
+      hotel:    lit ? (night > 0.5 ? '#5c4b62' : '#eae0ee') : '#615a66',
+      condo:    lit ? (night > 0.5 ? '#665344' : '#f0e6d9') : '#655f59',
+      security: '#36495c',
+    };
+    ctx.fillStyle = wallMap[u.use] || '#d8dbe2';
+    ctx.fillRect(rx, ry, rw, rh);
+
+    // Warm interior night glow when lit
+    if (lit && night > 0.35 && u.use !== 'security') {
+      ctx.fillStyle = `rgba(255, 224, 150, ${(night - 0.3) * 0.25})`;
+      ctx.fillRect(rx, ry, rw, rh);
+    }
+
+    // 2. Grade architectural trim band (top cornice)
+    if (u.grade === 'high') {
+      ctx.fillStyle = '#5c7c99';
+      ctx.fillRect(rx, ry, rw, 3);
+    } else if (u.grade === 'lux') {
+      ctx.fillStyle = '#b88c42';
+      ctx.fillRect(rx, ry, rw, 3.5);
+    }
+
+    // 3. Original miniature furniture silhouettes (procedural, non-copied!)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rx + 1, ry + 1, rw - 2, rh - 2);
+    ctx.clip();
+
+    if (u.use === 'office') {
+      // Desks & glowing monitors
+      const deskColor = lit ? '#7d8a9c' : '#4a4f5a';
+      ctx.fillStyle = deskColor;
+      for (let dx = rx + 6; dx < rx + rw - 10; dx += 18) {
+        ctx.fillRect(dx, ry + rh - 8, 12, 6);
+        if (lit) {
+          ctx.fillStyle = '#8ad0e6';
+          ctx.fillRect(dx + 3, ry + rh - 12, 6, 4);
+          ctx.fillStyle = deskColor;
+        }
+      }
+    } else if (u.use === 'shop') {
+      // Warm storefront awning stripes + counter & pendant lamps
+      ctx.fillStyle = u.grade === 'lux' ? '#8c3b3b' : '#c06a3c';
+      ctx.fillRect(rx, ry + 3, rw, 5);
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      for (let sx = rx + 4; sx < rx + rw; sx += 10) {
+        ctx.fillRect(sx, ry + 3, 4, 5);
+      }
+      if (lit) {
+        ctx.fillStyle = '#f8d27a';
+        for (let lx = rx + 12; lx < rx + rw - 8; lx += 20) {
+          ctx.fillRect(lx, ry + 10, 4, 3);
+        }
+      }
+      ctx.fillStyle = '#7a5a44';
+      ctx.fillRect(rx + 5, ry + rh - 7, rw - 10, 5);
+    } else if (u.use === 'hotel') {
+      // Neat bed + headboard + warm bedside lamp
+      ctx.fillStyle = '#6f5578';
+      ctx.fillRect(rx + 6, ry + rh - 11, 4, 9);
+      ctx.fillStyle = lit ? '#f7f4f9' : '#85808b';
+      ctx.fillRect(rx + 10, ry + rh - 8, Math.min(24, rw - 18), 6);
+      if (lit) {
+        ctx.fillStyle = '#f5c76e';
+        ctx.beginPath();
+        ctx.arc(rx + rw - 10, ry + 12, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (u.use === 'condo') {
+      // Warm wood floor + sofa + bookshelf + lamp
+      ctx.fillStyle = '#9c7857';
+      ctx.fillRect(rx, ry + rh - 3, rw, 3);
+      ctx.fillStyle = '#b56752';
+      ctx.fillRect(rx + 8, ry + rh - 10, 18, 7);
+      ctx.fillStyle = '#6e5846';
+      ctx.fillRect(rx + rw - 14, ry + 7, 9, rh - 10);
+      if (lit) {
+        ctx.fillStyle = '#ffe099';
+        ctx.fillRect(rx + 30, ry + 9, 4, 4);
+      }
+    } else if (u.use === 'security') {
+      // Monitor bank
+      ctx.fillStyle = '#1f2c38';
+      ctx.fillRect(rx + 6, ry + 6, rw - 12, rh - 12);
+      ctx.fillStyle = '#7fd4a8';
+      for (let mx = rx + 9; mx < rx + rw - 12; mx += 11) {
+        ctx.fillRect(mx, ry + 9, 8, 6);
+      }
+    }
+    ctx.restore();
+
+    // 4. Unit border & Status signifier (shape + symbol, never color alone!)
+    ctx.strokeStyle = isSelected ? '#ffd166' : 'rgba(55, 62, 78, 0.55)';
+    ctx.lineWidth = isSelected ? 2.5 : 1;
+    ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+
+    // Label tag (compact, readable)
+    const def = USE_DEFS[u.use];
+    const gradeMark = u.grade === 'lux' ? '★★★' : u.grade === 'high' ? '★★' : '';
+    ctx.font = '600 9px -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = lit && night < 0.5 && u.use !== 'security' ? '#2c3240' : '#eef1f6';
+    ctx.fillText(`${def.short}${u.size}${gradeMark ? ' ' + gradeMark : ''}`, rx + 4, ry + 4);
+
+    // Warning / Vacancy / Crime badges
+    if (!u.occupied) {
+      ctx.fillStyle = 'rgba(28, 32, 42, 0.72)';
+      ctx.fillRect(rx + rw - 28, ry + 4, 24, 12);
+      ctx.fillStyle = '#e2e6ef';
+      ctx.font = '600 8px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('空室', rx + rw - 16, ry + 6);
+    } else if (u.crimeDamagedQ > 0) {
+      ctx.fillStyle = '#a52c3e';
+      ctx.fillRect(rx + rw - 32, ry + 4, 28, 12);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '600 8px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('⚠盗難', rx + rw - 18, ry + 6);
+    } else if (u.warningQ > 0 || u.lastStress >= 85) {
+      ctx.fillStyle = '#a14a06';
+      ctx.fillRect(rx + rw - 32, ry + 4, 28, 12);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '600 8px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('⚠注意', rx + rw - 18, ry + 6);
+    }
+  }
+
+  _drawLink(ctx, lk, isSelected) {
+    const lowF = Math.min(lk.fromFloor, lk.toFloor);
+    const highF = Math.max(lk.fromFloor, lk.toFloor);
+    const x1 = this.cellToX(lk.x);
+    const w = this.cellW * 2;
+    const yBot = this.floorToBottomY(lowF) - 3;
+    const yTop = this.floorToBottomY(highF) - 3;
+    if (yTop > this.viewH + 30 || yBot < -30) return;
+
+    ctx.save();
+    if (lk.kind === 'stairs') {
+      // Crisp architectural diagonal stair steps
+      ctx.strokeStyle = isSelected ? '#ffd166' : '#586475';
+      ctx.lineWidth = isSelected ? 3 : 2;
+      ctx.beginPath();
+      const steps = 6;
+      for (let i = 0; i <= steps; i += 1) {
+        const px = x1 + 3 + ((w - 6) * i) / steps;
+        const py = yBot - ((yBot - yTop) * i) / steps;
+        if (i === 0) ctx.moveTo(px, py);
+        else {
+          ctx.lineTo(px, yBot - ((yBot - yTop) * (i - 1)) / steps);
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+    } else {
+      // Animated directional Escalator truss
+      const goingUp = lk.toFloor > lk.fromFloor;
+      ctx.strokeStyle = isSelected ? '#ffd166' : (goingUp ? '#2e7d63' : '#3a688c');
+      ctx.lineWidth = isSelected ? 5 : 4;
+      ctx.beginPath();
+      ctx.moveTo(x1 + 3, yBot);
+      ctx.lineTo(x1 + w - 3, yTop);
+      ctx.stroke();
+
+      // Animated moving chevrons showing exact flow direction!
+      const phase = (this.animTime * 1.4) % 1;
+      ctx.fillStyle = '#ffffff';
+      for (let i = 0; i < 4; i += 1) {
+        let t = (i / 4 + (goingUp ? phase : 1 - phase)) % 1;
+        const px = x1 + 3 + (w - 6) * t;
+        const py = yBot - (yBot - yTop) * t;
+        ctx.beginPath();
+        ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawShaft(ctx, sh, isSelected) {
+    const minF = Math.min(...sh.stops, 1);
+    const maxF = Math.max(...sh.stops, 2);
+    const sx = this.cellToX(sh.x);
+    const sw = this.cellW;
+    const yTop = this.floorToTopY(maxF);
+    const yBot = this.floorToBottomY(minF);
+
+    // Shaftway column
+    ctx.fillStyle = sh.serviceOnly ? 'rgba(60, 52, 42, 0.85)' : 'rgba(38, 46, 60, 0.84)';
+    ctx.fillRect(sx, yTop, sw, yBot - yTop);
+    ctx.strokeStyle = isSelected ? '#ffd166' : (sh.serviceOnly ? '#c49449' : '#6f8199');
+    ctx.lineWidth = isSelected ? 2 : 1;
+    ctx.strokeRect(sx + 0.5, yTop + 0.5, sw - 1, yBot - yTop - 1);
+
+    // Center cable rail
+    ctx.strokeStyle = 'rgba(200, 212, 228, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(sx + sw / 2, yTop);
+    ctx.lineTo(sx + sw / 2, yBot);
+    ctx.stroke();
+
+    // Stop-floor indicator doors & waiting queue badges
+    for (const fl of sh.stops) {
+      const fy = this.floorToTopY(fl);
+      if (fy > this.viewH + 20 || fy + this.floorH < -20) continue;
+      ctx.fillStyle = sh.serviceOnly ? 'rgba(218, 166, 84, 0.35)' : 'rgba(134, 186, 200, 0.32)';
+      ctx.fillRect(sx + 2, fy + 6, sw - 4, this.floorH - 9);
+
+      // Waiting queue count indicator
+      const qUp = sh.queues?.[`${fl}:1`]?.reduce((a, b) => a + b.size, 0) || 0;
+      const qDn = sh.queues?.[`${fl}:-1`]?.reduce((a, b) => a + b.size, 0) || 0;
+      const qTot = qUp + qDn;
+      if (qTot > 0) {
+        ctx.fillStyle = qTot > 16 ? '#c9384a' : qTot > 8 ? '#c96f16' : '#2d5c6c';
+        ctx.fillRect(sx + sw + 2, fy + 4, 18, 12);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '600 9px -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(qTot), sx + sw + 11, fy + 10);
+      }
+    }
+
+    // Moving EV Car!
+    const carBotY = this.floorToBottomY(sh.carY);
+    const carH = this.floorH - 6;
+    const carY = carBotY - carH - 3;
+    const onboardPax = (sh.onboard || []).reduce((a, o) => a + o.ag.size, 0);
+    const fillFrac = Math.min(1, onboardPax / Math.max(1, sh.cap));
+
+    ctx.fillStyle = sh.serviceOnly ? '#d4a259' : '#d6e3ec';
+    ctx.fillRect(sx + 2, carY, sw - 4, carH);
+    // Occupancy fill bar inside car
+    if (fillFrac > 0) {
+      ctx.fillStyle = fillFrac >= 0.9 ? '#c94c4c' : '#3d7b8c';
+      ctx.fillRect(sx + 3, carY + carH - Math.round((carH - 4) * fillFrac) - 2, sw - 6, Math.round((carH - 4) * fillFrac));
+    }
+    ctx.strokeStyle = '#1f2633';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(sx + 2, carY, sw - 4, carH);
+  }
+
+  _drawAgents(ctx, agents) {
+    for (const ag of agents) {
+      if (ag.state === 'ev_ride' || ag.state === 'shop_stay' || ag.state === 'done') continue;
+      const px = this.cellToX(ag.x) + this.cellW * 0.5;
+      const py = this.floorToBottomY(ag.y) - 4;
+      if (py < -20 || py > this.viewH + 20) continue;
+
+      let color = '#2c4a6b'; // worker
+      if (ag.role === 'resident') color = '#c45d4a';
+      else if (ag.role === 'visitor' || ag.role === 'guest') color = '#2d7a64';
+      else if (ag.role === 'service') color = '#c98824';
+      // Shift color subtly if waiting impatiently
+      if (ag.state === 'queue' && ag.missed > 0) color = '#d63e4a';
+
+      // Draw crisp miniature person silhouette (head + body; cart box for service; extra head for family!)
+      ctx.fillStyle = color;
+      ctx.fillRect(px - 2, py - 9, 4, 6);
+      ctx.beginPath();
+      ctx.arc(px, py - 11, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (ag.spec.hasCart) {
+        ctx.fillStyle = '#e0b35a';
+        ctx.fillRect(px + 2.5, py - 6, 4.5, 4);
+      } else if (ag.size > 1) {
+        ctx.fillStyle = color;
+        ctx.fillRect(px + 3, py - 7, 3, 4);
+        ctx.beginPath();
+        ctx.arc(px + 4.5, py - 8.5, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  _drawHoverGhost(ctx, uiState) {
+    const { floor, cell } = uiState.hover;
+    if (floor < 1 || floor > MAX_FLOOR || cell < 0 || cell >= GRID_WIDTH_CELLS) return;
+    let wCells = 1;
+    let hFloors = 1;
+    if (USE_DEFS[uiState.tool]) {
+      const sz = USE_DEFS[uiState.tool].supportsSize ? uiState.size : 'S';
+      wCells = unitWidthCells(uiState.tool, sz);
+    } else if (uiState.tool === 'lobby') {
+      wCells = 6;
+    } else if (['stairs', 'escUp', 'escDown'].includes(uiState.tool)) {
+      wCells = 2;
+      hFloors = 2;
+    }
+    const rx = this.cellToX(cell);
+    const ry = this.floorToTopY(floor + hFloors - 1);
+    const rw = wCells * this.cellW;
+    const rh = hFloors * this.floorH;
+
+    ctx.fillStyle = uiState.tool === 'demolish' ? 'rgba(180, 50, 65, 0.30)' : 'rgba(90, 170, 195, 0.32)';
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = uiState.tool === 'demolish' ? '#e56b7a' : '#86bac8';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+  }
+}
