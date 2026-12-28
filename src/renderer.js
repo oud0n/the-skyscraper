@@ -17,10 +17,12 @@ export class TowerRenderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+    this.zoom = 1.0;
     this.cellW = 19;
     this.floorH = 34;
-    this.rulerW = 42;
-    this.groundPad = 44;
+    this.rulerW = 44;
+    this.groundPad = 48;
+    this.scrollX = 0; // horizontal pan offset (when zoomed in)
     this.scrollY = 0; // pixels scrolled up from bottom (0 = ground at bottom)
     this.animTime = 0;
   }
@@ -37,24 +39,44 @@ export class TowerRenderer {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.viewW = w;
     this.viewH = h;
-    // Adapt cellW smoothly to fit 48 cells comfortably
     const usableW = w - this.rulerW - 24;
-    this.cellW = Math.max(13, Math.min(24, Math.floor(usableW / GRID_WIDTH_CELLS)));
-    this.originX = this.rulerW + Math.max(8, Math.floor((usableW - this.cellW * GRID_WIDTH_CELLS) / 2));
+    const baseCellW = Math.max(14, Math.min(24, Math.floor(usableW / GRID_WIDTH_CELLS)));
+    this.cellW = Math.max(10, Math.round(baseCellW * this.zoom));
+    this.floorH = Math.max(22, Math.round(34 * this.zoom));
+    const gridW = this.cellW * GRID_WIDTH_CELLS;
+    this.baseOriginX = this.rulerW + Math.max(12, Math.floor((usableW - gridW) / 2));
     this.clampScroll();
   }
 
   getMaxScroll() {
-    const totalH = MAX_FLOOR * this.floorH + this.groundPad + 48;
+    const totalH = MAX_FLOOR * this.floorH + this.groundPad + 64;
     return Math.max(0, totalH - (this.viewH || 600));
+  }
+
+  getMaxScrollX() {
+    const usableW = (this.viewW || 800) - this.rulerW - 24;
+    const gridW = this.cellW * GRID_WIDTH_CELLS;
+    return Math.max(0, gridW - usableW);
   }
 
   clampScroll() {
     this.scrollY = Math.max(0, Math.min(this.getMaxScroll(), this.scrollY));
+    this.scrollX = Math.max(0, Math.min(this.getMaxScrollX(), this.scrollX));
+  }
+
+  setZoom(nextZoom) {
+    const clamped = Math.max(0.7, Math.min(2.0, Math.round(nextZoom * 100) / 100));
+    if (clamped === this.zoom) return this.zoom;
+    const oldFloorH = this.floorH || 34;
+    const centerFloor = ((this.viewH || 600) * 0.5 + this.scrollY) / oldFloorH;
+    this.zoom = clamped;
+    this.resize();
+    this.scrollY = centerFloor * this.floorH - (this.viewH || 600) * 0.5;
+    this.clampScroll();
+    return this.zoom;
   }
 
   floorToBottomY(floor) {
-    // Ground line (bottom of 1F) sits at viewH - groundPad + scrollY
     const groundY = this.viewH - this.groundPad + this.scrollY;
     return groundY - (floor - 1) * this.floorH;
   }
@@ -64,17 +86,44 @@ export class TowerRenderer {
   }
 
   cellToX(cell) {
-    return this.originX + cell * this.cellW;
+    return (this.baseOriginX || this.rulerW + 12) - this.scrollX + cell * this.cellW;
   }
 
   screenToGrid(clientX, clientY) {
     const rect = this.canvas.getBoundingClientRect();
     const sx = clientX - rect.left;
     const sy = clientY - rect.top;
-    const cell = Math.floor((sx - this.originX) / this.cellW);
+    const originX = (this.baseOriginX || this.rulerW + 12) - this.scrollX;
+    const cell = Math.floor((sx - originX) / this.cellW);
     const groundY = this.viewH - this.groundPad + this.scrollY;
     const floor = Math.floor((groundY - sy) / this.floorH) + 1;
     return { cell, floor, sx, sy };
+  }
+
+  getShaftHandleRect(sh) {
+    const topF = Math.max(...sh.stops, 2);
+    const cx = this.cellToX(sh.x) + this.cellW * 0.5;
+    const cy = this.floorToTopY(topF) - 10;
+    return { x: cx - 12, y: cy - 10, w: 24, h: 18, cx, cy, topF };
+  }
+
+  hitTestShaftHandle(sh, sx, sy) {
+    const r = this.getShaftHandleRect(sh);
+    return sx >= r.x - 4 && sx <= r.x + r.w + 4 && sy >= r.y - 4 && sy <= r.y + r.h + 4;
+  }
+
+  hitTestShaftStopDot(world, sh, sx, sy) {
+    const supported = world.getSupportedFloorsAtX(sh.x);
+    const dotX = this.cellToX(sh.x) + this.cellW + 12;
+    for (const fl of supported) {
+      const dotY = this.floorToTopY(fl) + this.floorH * 0.5;
+      const dx = sx - dotX;
+      const dy = sy - dotY;
+      if (dx * dx + dy * dy <= 10 * 10) {
+        return fl;
+      }
+    }
+    return null;
   }
 
   // --- Time-of-day sky & ambient lighting ---
@@ -123,8 +172,8 @@ export class TowerRenderer {
       ctx.fillStyle = sky.nightFactor > 0.5 ? '#353c48' : '#8b929e';
       ctx.fillRect(0, groundY, this.viewW, 5);
       // Subtle avenue trees flanking tower
-      this._drawStreetTree(ctx, this.originX - 16, groundY, sky.nightFactor);
-      this._drawStreetTree(ctx, this.originX + GRID_WIDTH_CELLS * this.cellW + 16, groundY, sky.nightFactor);
+      this._drawStreetTree(ctx, this.cellToX(0) - 16, groundY, sky.nightFactor);
+      this._drawStreetTree(ctx, this.cellToX(GRID_WIDTH_CELLS) + 16, groundY, sky.nightFactor);
     }
 
     // 4. Floor ruler & subtle sky-lobby guide lines
@@ -154,8 +203,18 @@ export class TowerRenderer {
     // 9. Miniature People (walking, queuing, riding stairs/escalators)
     this._drawAgents(ctx, world.agents);
 
-    // 10. Placement hover ghost
-    if (uiState.hover && uiState.tool !== 'inspect') {
+    // 10. Direct EV Shaft Controls (Stop Dots & Top Extension Handle) when selected in inspect mode
+    if (uiState.mode === 'inspect' && uiState.selected?.kind === 'shaft') {
+      const selSh = world.shafts.find((s) => s.id === uiState.selected.id);
+      if (selSh) {
+        this._drawSelectedShaftControls(ctx, world, selSh, uiState);
+      }
+    }
+
+    // 11. Placement Drag Range Preview OR Hover Ghost
+    if (uiState.rangeDrag) {
+      this._drawDragRangePreview(ctx, world, uiState);
+    } else if (uiState.hover && uiState.mode !== 'inspect') {
       this._drawHoverGhost(ctx, world, uiState);
     }
   }
@@ -231,8 +290,8 @@ export class TowerRenderer {
       if (isLobbyFl) {
         ctx.strokeStyle = 'rgba(134, 186, 200, 0.22)';
         ctx.beginPath();
-        ctx.moveTo(this.originX, yTop + this.floorH);
-        ctx.lineTo(this.originX + GRID_WIDTH_CELLS * this.cellW, yTop + this.floorH);
+        ctx.moveTo(this.cellToX(0), yTop + this.floorH);
+        ctx.lineTo(this.cellToX(GRID_WIDTH_CELLS), yTop + this.floorH);
         ctx.stroke();
       }
     }
@@ -606,22 +665,135 @@ export class TowerRenderer {
     }
   }
 
+  _drawSelectedShaftControls(ctx, world, sh, uiState) {
+    const supported = world.getSupportedFloorsAtX(sh.x);
+    const dotX = this.cellToX(sh.x) + this.cellW + 12;
+
+    // 1. Direct clickable Stop Dots on every built floor
+    for (const fl of supported) {
+      const dotY = this.floorToTopY(fl) + this.floorH * 0.5;
+      if (dotY < -20 || dotY > this.viewH + 20) continue;
+      const isStop = sh.stops.includes(fl);
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = isStop ? '#33606f' : 'rgba(28, 33, 44, 0.85)';
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = isStop ? '#a6dae8' : '#8a95aa';
+      ctx.stroke();
+
+      if (isStop) {
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+      }
+    }
+
+    // 2. Top Extension Handle (drag up/down to extend or shorten EV shaft)
+    const hr = this.getShaftHandleRect(sh);
+    ctx.fillStyle = '#33606f';
+    ctx.strokeStyle = '#a6dae8';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(hr.x, hr.y, hr.w, hr.h, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 10px -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('▲', hr.cx, hr.cy + 0.5);
+
+    // 3. Live ghost when dragging the shaft top handle
+    if (uiState.shaftDrag && uiState.shaftDrag.shaftId === sh.id) {
+      const targetF = Math.max(1, Math.min(MAX_FLOOR, uiState.shaftDrag.targetFloor));
+      const minStop = Math.min(...sh.stops);
+      const valid = supported.includes(targetF) && targetF > minStop;
+      const sx = this.cellToX(sh.x);
+      const yTop = this.floorToTopY(targetF);
+      const yBot = this.floorToBottomY(minStop);
+      ctx.fillStyle = valid ? 'rgba(90, 170, 195, 0.28)' : 'rgba(205, 62, 76, 0.28)';
+      ctx.fillRect(sx, yTop, this.cellW, Math.max(this.floorH, yBot - yTop));
+      ctx.strokeStyle = valid ? '#86bac8' : '#ef6f7c';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(sx + 0.5, yTop + 0.5, this.cellW - 1, Math.max(this.floorH, yBot - yTop) - 1);
+
+      const pill = valid ? `最上階: ${targetF}F` : `${targetF}F 延伸不可（床が必要）`;
+      this._drawCanvasPill(ctx, sx + this.cellW + 8, yTop + 6, pill, !valid);
+    }
+  }
+
+  _drawDragRangePreview(ctx, world, uiState) {
+    const drag = uiState.rangeDrag;
+    const isLobby = drag.tool === 'lobby';
+    const lobbyOk = !isLobby || LOBBY_FLOORS.has(drag.floor);
+    const resolved = lobbyOk
+      ? world.resolveFloorSpan(drag.floor, drag.startCell, drag.curCell)
+      : { ok: false, cells: [], error: 'ロビーは 1・9・15・21F のみ' };
+
+    const lo = Math.max(0, Math.min(drag.startCell, drag.curCell));
+    const hi = Math.min(GRID_WIDTH_CELLS - 1, Math.max(drag.startCell, drag.curCell));
+    const cells = resolved.ok ? resolved.cells : [];
+    const drawLo = cells.length > 0 ? cells[0] : lo;
+    const drawHi = cells.length > 0 ? cells[cells.length - 1] : hi;
+    const rx = this.cellToX(drawLo);
+    const ry = this.floorToTopY(drag.floor);
+    const rw = (drawHi - drawLo + 1) * this.cellW;
+
+    const existing = isLobby ? new Set(world.lobbies[drag.floor] || []) : (world.floors[drag.floor] || new Set());
+    const newCount = cells.filter((cx) => !existing.has(cx)).length;
+    const unitCost = isLobby ? 40 : 10;
+    const ok = resolved.ok && newCount > 0;
+
+    ctx.fillStyle = ok ? 'rgba(90, 170, 195, 0.36)' : 'rgba(205, 62, 76, 0.34)';
+    ctx.fillRect(rx, ry, rw, this.floorH);
+    ctx.strokeStyle = ok ? '#86bac8' : '#ef6f7c';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, this.floorH - 1);
+
+    const label = ok
+      ? `${isLobby ? 'ロビー' : 'フロア'} +${newCount}セル（¥${(newCount * unitCost).toLocaleString()}）`
+      : (resolved.error || 'すでに敷設済み');
+    this._drawCanvasPill(ctx, rx, ry - 20, label, !ok);
+  }
+
+  _drawCanvasPill(ctx, x, y, text, isDanger = false) {
+    ctx.font = '600 11px -apple-system, sans-serif';
+    const tw = ctx.measureText(text).width + 12;
+    const lx = Math.min(this.viewW - tw - 6, Math.max(this.rulerW + 4, x));
+    const ly = Math.max(6, y);
+    ctx.fillStyle = isDanger ? 'rgba(54, 18, 24, 0.92)' : 'rgba(22, 34, 44, 0.90)';
+    ctx.beginPath();
+    ctx.roundRect(lx, ly, tw, 18, 4);
+    ctx.fill();
+    ctx.fillStyle = isDanger ? '#ffb5be' : '#e6f4f8';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, lx + 6, ly + 9.5);
+  }
+
   _drawHoverGhost(ctx, world, uiState) {
     const { floor, cell } = uiState.hover;
     if (floor < 1 || floor > MAX_FLOOR || cell < 0 || cell >= GRID_WIDTH_CELLS) return;
 
-    if (uiState.tool === 'demolish') {
+    if (uiState.mode === 'demolish') {
       const rx = this.cellToX(cell);
       const ry = this.floorToTopY(floor);
-      ctx.fillStyle = 'rgba(180, 50, 65, 0.30)';
+      ctx.fillStyle = 'rgba(205, 62, 76, 0.32)';
       ctx.fillRect(rx, ry, this.cellW, this.floorH);
-      ctx.strokeStyle = '#e56b7a';
+      ctx.strokeStyle = '#ef6f7c';
       ctx.lineWidth = 1.5;
       ctx.strokeRect(rx + 0.5, ry + 0.5, this.cellW - 1, this.floorH - 1);
+      if (uiState.demolishPreview) {
+        this._drawCanvasPill(ctx, rx, ry - 20, uiState.demolishPreview, true);
+      }
       return;
     }
 
-    const check = world.canPlace(uiState.tool, floor, cell, {
+    const tool = uiState.buildTool;
+    const check = world.canPlace(tool, floor, cell, {
       size: uiState.size,
       grade: uiState.grade,
     });
@@ -638,17 +810,7 @@ export class TowerRenderer {
     ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
 
     if (!check.ok && check.reason) {
-      ctx.font = '600 10px -apple-system, sans-serif';
-      const label = check.reason;
-      const tw = ctx.measureText(label).width + 10;
-      const lx = Math.min(this.viewW - tw - 6, Math.max(this.rulerW + 4, rx));
-      const ly = Math.max(4, ry - 18);
-      ctx.fillStyle = 'rgba(32, 18, 22, 0.86)';
-      ctx.fillRect(lx, ly, tw, 16);
-      ctx.fillStyle = '#ffb5be';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, lx + 5, ly + 8);
+      this._drawCanvasPill(ctx, rx, ry - 20, check.reason, true);
     }
   }
 }

@@ -195,26 +195,33 @@ export class TowerWorld {
     return this.hasSlabRange(floor - 1, xStart, width);
   }
 
-  resolveFloorCells(floor, x, width = 6) {
+  resolveFloorSpan(floor, startX, endX) {
     if (floor < 1 || floor > MAX_FLOOR) {
       return { ok: false, cells: [], error: `階数が範囲外です（1〜${MAX_FLOOR}F）` };
     }
-    if (x < 0 || x >= GRID_WIDTH_CELLS) {
+    if (startX < 0 || startX >= GRID_WIDTH_CELLS) {
       return { ok: false, cells: [], error: '盤面の外にはみ出しています' };
     }
-    if (floor >= 2 && !this.hasLowerSupport(floor, x, 1)) {
+    if (floor >= 2 && !this.hasLowerSupport(floor, startX, 1)) {
       return { ok: false, cells: [], error: `下の階（${floor - 1}F）に床がないため建設できません` };
     }
-    const xEnd = Math.min(GRID_WIDTH_CELLS, x + width);
+    const clampedEnd = Math.max(0, Math.min(GRID_WIDTH_CELLS - 1, endX));
+    const step = clampedEnd >= startX ? 1 : -1;
     const cells = [];
-    for (let cx = x; cx < xEnd; cx += 1) {
+    for (let cx = startX; ; cx += step) {
       if (floor >= 2 && !this.hasLowerSupport(floor, cx, 1)) break;
       cells.push(cx);
+      if (cx === clampedEnd) break;
     }
     if (cells.length === 0) {
       return { ok: false, cells: [], error: `下の階（${floor - 1}F）に床がないため建設できません` };
     }
+    cells.sort((a, b) => a - b);
     return { ok: true, cells };
+  }
+
+  resolveFloorCells(floor, x, width = 6) {
+    return this.resolveFloorSpan(floor, x, x + Math.max(1, width) - 1);
   }
 
   ensureFloorSlab(floor, xStart, width) {
@@ -265,8 +272,8 @@ export class TowerWorld {
 
   // --- Construction & Editing Actions ---
 
-  placeFloor(floor, x, width = 6, { free = false } = {}) {
-    const resolved = this.resolveFloorCells(floor, x, width);
+  placeFloorRange(floor, startX, endX, { free = false } = {}) {
+    const resolved = this.resolveFloorSpan(floor, startX, endX);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const existing = this.floors[floor] || new Set();
     const newCells = resolved.cells.filter((cx) => !existing.has(cx));
@@ -284,11 +291,15 @@ export class TowerWorld {
     return { ok: true, cost, cells: newCells };
   }
 
-  placeLobby(floor, x, width = 6, { free = false } = {}) {
+  placeFloor(floor, x, width = 6, opts = {}) {
+    return this.placeFloorRange(floor, x, x + Math.max(1, width) - 1, opts);
+  }
+
+  placeLobbyRange(floor, startX, endX, { free = false } = {}) {
     if (!LOBBY_FLOORS.has(floor)) {
       return { ok: false, error: `ロビーは ${Array.from(LOBBY_FLOORS).join('・')} 階のみ設置可能です` };
     }
-    const resolved = this.resolveFloorCells(floor, x, width);
+    const resolved = this.resolveFloorSpan(floor, startX, endX);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     if (!this.lobbies[floor]) this.lobbies[floor] = [];
     const existing = new Set(this.lobbies[floor]);
@@ -307,6 +318,10 @@ export class TowerWorld {
     }
     this.refreshValuation();
     return { ok: true, cost, cells: newCells };
+  }
+
+  placeLobby(floor, x, width = 6, opts = {}) {
+    return this.placeLobbyRange(floor, x, x + Math.max(1, width) - 1, opts);
   }
 
   placeUnit(use, size, grade, floor, x, { free = false, occupied = true, customAskPrice = null } = {}) {
@@ -471,6 +486,44 @@ export class TowerWorld {
     sh.history = {};
     this._ensureShaftRuntime(sh);
     this._log(`${sh.id} の停車階を更新: [${sh.stops.join(', ')}]`);
+    this.refreshValuation();
+    return { ok: true, stops: sh.stops.slice() };
+  }
+
+  extendShaftToFloor(shaftId, targetFloor) {
+    const sh = this.shafts.find((s) => s.id === shaftId);
+    if (!sh) return { ok: false, error: 'EVが見つかりません' };
+    if (targetFloor < 1 || targetFloor > MAX_FLOOR) return { ok: false, error: '階数が範囲外です' };
+    const supported = this.getSupportedFloorsAtX(sh.x);
+    if (!supported.includes(targetFloor)) {
+      return { ok: false, error: `${targetFloor}Fまで床が繋がっていないため延伸できません` };
+    }
+    const minStop = Math.min(...sh.stops);
+    const maxStop = Math.max(...sh.stops);
+    if (targetFloor <= minStop) {
+      return { ok: false, error: `最下停車階（${minStop}F）より上の階を指定してください` };
+    }
+    if (targetFloor === maxStop) {
+      return { ok: true, stops: sh.stops.slice(), unchanged: true };
+    }
+    if (targetFloor < maxStop && sh.onboard && sh.onboard.some((o) => o.destFloor > targetFloor)) {
+      return { ok: false, error: '上階へ向かう乗客が降りてから短縮してください' };
+    }
+    if (targetFloor > maxStop) {
+      sh.stops.push(targetFloor);
+      sh.stops.sort((a, b) => a - b);
+    } else {
+      sh.stops = sh.stops.filter((fl) => fl <= targetFloor);
+      if (!sh.stops.includes(targetFloor)) sh.stops.push(targetFloor);
+      sh.stops.sort((a, b) => a - b);
+      if (sh.carFloor > targetFloor) {
+        sh.carFloor = targetFloor;
+        sh.carY = targetFloor;
+      }
+    }
+    sh.history = {};
+    this._ensureShaftRuntime(sh);
+    this._log(`${sh.id} の最上停車階を ${targetFloor}F に変更しました`);
     this.refreshValuation();
     return { ok: true, stops: sh.stops.slice() };
   }

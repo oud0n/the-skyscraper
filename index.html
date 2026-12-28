@@ -8,7 +8,7 @@
 </head>
 <body>
   <div id="app">
-    <!-- Top HUD Bar (compact architectural header) -->
+    <!-- Top Compact Status Bar -->
     <header class="hud-bar" role="banner">
       <div class="hud-group hud-clock-group">
         <div class="clock-face" aria-label="ゲーム内時刻">
@@ -16,7 +16,7 @@
           <span id="hud-clock" class="hud-num hud-time">07:50</span>
         </div>
         <div class="speed-controls" role="group" aria-label="再生速度">
-          <button class="speed-btn" data-speed="0" title="一時停止 (Space)">⏸</button>
+          <button class="speed-btn" data-speed="0" title="一時停止 (Space)">一時停止</button>
           <button class="speed-btn active" data-speed="1" title="通常 (1)">1x</button>
           <button class="speed-btn" data-speed="3" title="3倍速 (2)">3x</button>
           <button class="speed-btn" data-speed="10" title="10倍速 (3)">10x</button>
@@ -26,11 +26,11 @@
 
       <div class="hud-group hud-metrics">
         <div class="metric-item">
-          <span class="metric-label">星ランク</span>
+          <span class="metric-label">ランク</span>
           <span id="hud-stars" class="metric-val hud-stars">★★☆☆</span>
         </div>
         <div class="metric-item">
-          <span class="metric-label">入居 / 需要枠</span>
+          <span class="metric-label">入居 / 上限</span>
           <span id="hud-pop" class="metric-val hud-num">0 / 0</span>
         </div>
         <div class="metric-item">
@@ -38,63 +38,97 @@
           <span id="hud-cash" class="metric-val hud-num">¥0</span>
         </div>
         <div class="metric-item metric-primary">
-          <span class="metric-label">ビル不動産価値 (NOI)</span>
+          <span class="metric-label">不動産価値</span>
           <span id="hud-value" class="metric-val hud-num">¥0</span>
         </div>
       </div>
 
       <div class="hud-group hud-actions">
-        <select id="preset-select" aria-label="初期ビル切替" class="compact-select">
-          <option value="sample21">21F サンプルビル</option>
-          <option value="starter">1F から新規作成</option>
-        </select>
-        <button id="btn-reset" class="action-btn" title="選択したプリセットで最初からやり直す">切替</button>
-        <span class="bar-sep"></span>
-        <button id="btn-save-local" class="action-btn" title="ブラウザへ即保存">保存</button>
-        <button id="btn-load-local" class="action-btn" title="ブラウザから読込">読込</button>
-        <button id="btn-export-json" class="action-btn" title="JSONファイルへ書き出し">JSON書出</button>
-        <button id="btn-import-json" class="action-btn" title="JSONファイルから読み込み">JSON読込</button>
-        <input id="file-import" type="file" accept="application/json,.json" hidden />
+        <button id="btn-toggle-finance" class="action-btn" aria-expanded="false">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13h12M4 11V7M8 11V4M12 11V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>
+          <span>経営</span>
+        </button>
+        <button id="btn-toggle-menu" class="action-btn" aria-expanded="false" aria-controls="menu-popover">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>
+          <span>メニュー</span>
+        </button>
       </div>
     </header>
 
-    <!-- Non-blocking status / warning banner -->
-    <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+    <!-- Main Full-Width Building Cutaway Stage -->
+    <main class="canvas-stage" aria-label="ビル断面ビュー">
+      <canvas id="tower-canvas"></canvas>
 
-    <!-- Main Workspace -->
-    <div class="workspace">
-      <!-- Left Build Dock (tactile architectural tool palette) -->
-      <aside class="tool-dock" aria-label="建築・操作ツール">
-        <div class="dock-section">
-          <div class="dock-title">操作</div>
-          <div class="tool-grid">
-            <button class="tool-btn active" data-tool="inspect"><span>点検</span><small>選択</small></button>
-            <button class="tool-btn tool-danger" data-tool="demolish"><span>撤去</span><small>削除</small></button>
+      <!-- Non-blocking Floating Status Toast -->
+      <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+      <!-- Menu Popover (Save / Load / Preset Switch) -->
+      <section id="menu-popover" class="menu-popover hidden" aria-label="保存とビル切替">
+        <div class="popover-section">
+          <div class="popover-title">ビルの切替（最初から開始）</div>
+          <div class="popover-row">
+            <button id="btn-preset-sample21" class="menu-item-btn">
+              <strong>21F サンプルビル</strong>
+              <small>稼働中のビルで動線や設定を試す</small>
+            </button>
+            <button id="btn-preset-starter" class="menu-item-btn">
+              <strong>1F から新規作成</strong>
+              <small>ロビーだけから自分で積み上げる</small>
+            </button>
           </div>
         </div>
-
-        <div class="dock-section">
-          <div class="dock-title">区画（賃貸・宿泊・分譲）</div>
-          <div class="tool-grid">
-            <button class="tool-btn" data-tool="floor"><span>フロア</span><small>空床 ¥10</small></button>
-            <button class="tool-btn" data-tool="lobby"><span>ロビー</span><small>1/9/15/21F</small></button>
-            <button class="tool-btn" data-tool="office"><span>オフィス</span><small>賃料</small></button>
-            <button class="tool-btn" data-tool="shop"><span>ショップ</span><small>実入店</small></button>
-            <button class="tool-btn" data-tool="hotel"><span>ホテル</span><small>宿泊</small></button>
-            <button class="tool-btn" data-tool="condo"><span>分譲住居</span><small>売買</small></button>
-            <button class="tool-btn" data-tool="security"><span>警備室</span><small>治安</small></button>
+        <div class="popover-section">
+          <div class="popover-title">セーブ・ロード</div>
+          <div class="popover-grid">
+            <button id="btn-save-local" class="action-btn">ブラウザへ保存</button>
+            <button id="btn-load-local" class="action-btn">ブラウザから読込</button>
+            <button id="btn-export-json" class="action-btn">JSONファイル書出</button>
+            <button id="btn-import-json" class="action-btn">JSONファイル読込</button>
           </div>
+          <input id="file-import" type="file" accept="application/json,.json" hidden />
+        </div>
+      </section>
 
-          <div id="unit-options" class="unit-options hidden">
-            <div class="opt-row">
-              <span class="opt-label">サイズ</span>
+      <!-- Contextual Slide-Over Sheet (opens ONLY when inspecting an item or viewing Finance) -->
+      <aside id="side-sheet" class="side-sheet hidden" aria-label="詳細・経営パネル">
+        <div class="sheet-header">
+          <span id="sheet-title" class="sheet-title">詳細</span>
+          <button id="btn-close-sheet" class="icon-close-btn" title="閉じる (Esc)" aria-label="閉じる">✕</button>
+        </div>
+        <div id="sheet-body" class="sheet-body"></div>
+      </aside>
+    </main>
+
+    <!-- Bottom Interactive Dock -->
+    <footer class="bottom-deck" role="region" aria-label="操作バー">
+      <!-- 1-Line Contextual Action Guide -->
+      <div id="action-guide" class="action-guide" aria-live="polite"></div>
+
+      <!-- Expandable Build Tray (visible only in 'build' mode) -->
+      <div id="build-tray" class="build-tray hidden" aria-label="建設メニュー">
+        <div class="tray-top">
+          <div class="tray-tabs" role="tablist" aria-label="建設カテゴリ">
+            <button class="tray-tab active" data-cat="base" role="tab">土台（床・ロビー）</button>
+            <button class="tray-tab" data-cat="room" role="tab">部屋（テナント）</button>
+            <button class="tray-tab" data-cat="transit" role="tab">縦移動（EV・階段）</button>
+          </div>
+          <button id="btn-close-tray" class="mini-btn" title="建設トレイを閉じて『みる』に戻る (Esc)">閉じる</button>
+        </div>
+
+        <div id="tray-items" class="tray-items"></div>
+
+        <div class="tray-detail">
+          <div id="tray-desc" class="tray-desc"></div>
+          <div id="unit-options" class="tray-options hidden">
+            <div class="opt-inline">
+              <span class="opt-label">広さ</span>
               <div class="seg-group" id="size-group">
                 <button class="seg-btn" data-size="S">S</button>
                 <button class="seg-btn active" data-size="M">M</button>
                 <button class="seg-btn" data-size="L">L</button>
               </div>
             </div>
-            <div class="opt-row">
+            <div class="opt-inline">
               <span class="opt-label">グレード</span>
               <div class="seg-group" id="grade-group">
                 <button class="seg-btn active" data-grade="std">標準</button>
@@ -102,58 +136,35 @@
                 <button class="seg-btn" data-grade="lux">最高級</button>
               </div>
             </div>
-            <div id="build-cost-preview" class="cost-preview">建設費: —</div>
           </div>
+          <div id="build-cost-preview" class="tray-cost hud-num"></div>
+        </div>
+      </div>
+
+      <!-- Primary 3-Mode Bar + Zoom Controls -->
+      <div class="primary-bar">
+        <div class="mode-group" role="group" aria-label="操作モード">
+          <button class="mode-btn active" data-mode="inspect" title="部屋やEVをクリックして確認・設定。ドラッグで画面移動 (Esc)">
+            <svg class="mode-ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12.5 12.5L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span class="mode-text"><strong>みる</strong><small>選択・設定・移動</small></span>
+          </button>
+          <button class="mode-btn" data-mode="build" title="床・部屋・EV・階段を選んで建設する (B)">
+            <svg class="mode-ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16h14M5 16V6l5-3 5 3v10M8.5 16v-4h3v4" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/></svg>
+            <span class="mode-text"><strong>たてる</strong><small>床・部屋・EV</small></span>
+          </button>
+          <button class="mode-btn mode-danger" data-mode="demolish" title="クリックした部屋・設備・最上の空き床を撤去する (D)">
+            <svg class="mode-ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12M7.5 6V4.5h5V6M6 6l.8 10.5h6.4L14 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+            <span class="mode-text"><strong>こわす</strong><small>撤去</small></span>
+          </button>
         </div>
 
-        <div class="dock-section">
-          <div class="dock-title">縦移動（Esc ＞ EV ＞ 階段）</div>
-          <div class="tool-grid">
-            <button class="tool-btn" data-tool="evPass"><span>標準EV</span><small>定員16</small></button>
-            <button class="tool-btn" data-tool="evSvc"><span>業務EV</span><small>台車専用</small></button>
-            <button class="tool-btn" data-tool="stairs"><span>階段</span><small>双方向</small></button>
-            <button class="tool-btn" data-tool="escUp"><span>Esc ▲</span><small>上り専用</small></button>
-            <button class="tool-btn" data-tool="escDown"><span>Esc ▼</span><small>下り専用</small></button>
-          </div>
+        <div class="zoom-group" role="group" aria-label="表示倍率">
+          <button id="btn-zoom-out" class="zoom-btn" title="縮小 (−)">−</button>
+          <button id="btn-zoom-reset" class="zoom-btn zoom-label hud-num" title="標準倍率に戻す">100%</button>
+          <button id="btn-zoom-in" class="zoom-btn" title="拡大 (＋)">＋</button>
         </div>
-
-        <div class="dock-section">
-          <div class="dock-title">EV停車階プリセット（2基）</div>
-          <div class="seg-group full-width">
-            <button class="seg-btn" data-evpreset="A" title="1-9F / 9-21F">A 中層乗換</button>
-            <button class="seg-btn" data-evpreset="B" title="1-9F / 1-21F">B 直通分離</button>
-            <button class="seg-btn" data-evpreset="C" title="両方 1-9-21F">C 全階停車</button>
-          </div>
-        </div>
-      </aside>
-
-      <!-- Center Hero Building Cutaway Canvas -->
-      <main class="canvas-stage" aria-label="ビル断面ビュー">
-        <canvas id="tower-canvas"></canvas>
-        <div class="canvas-hint" id="canvas-hint">
-          クリック: 点検 / 設置 ・ ホイール/ドラッグ: 上下スクロール ・ Space: 一時停止
-        </div>
-      </main>
-
-      <!-- Right Inspector & Building Diagnostics Drawer -->
-      <aside class="inspector-pane" aria-label="点検・診断パネル">
-        <div class="pane-tabs" role="tablist">
-          <button class="pane-tab active" data-tab="inspect" role="tab">選択中</button>
-          <button class="pane-tab" data-tab="summary" role="tab">経営・診断</button>
-          <button class="pane-tab" data-tab="log" role="tab">履歴</button>
-        </div>
-
-        <div id="tab-inspect" class="pane-body">
-          <div class="empty-hint">
-            ビル内の区画・EV・階段をクリックすると、ストレス内訳・価格補正・停車階設定を確認できます。
-          </div>
-        </div>
-
-        <div id="tab-summary" class="pane-body hidden"></div>
-
-        <div id="tab-log" class="pane-body hidden"></div>
-      </aside>
-    </div>
+      </div>
+    </footer>
   </div>
 
   <script type="module" src="./src/main.js"></script>

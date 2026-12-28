@@ -184,3 +184,31 @@ test('Structural support: upper floors require full lower-floor slab & cannot fl
     }
   }
 });
+
+test('Direct manipulation: horizontal range floor build & EV shaft top extension/shortening', () => {
+  const w = createStarterTower(); // 1F lobby x=10..37
+
+  // Dragging right-to-left across 2F stops cleanly at 1F boundary (x=10) without overhanging
+  const drag2 = w.placeFloorRange(2, 18, 5);
+  assert.equal(drag2.ok, true);
+  assert.deepEqual(drag2.cells, [10, 11, 12, 13, 14, 15, 16, 17, 18]);
+
+  // Build 3F & 4F at x=14..18 so EV can be extended upward
+  assert.equal(w.placeFloorRange(3, 14, 18).ok, true);
+  assert.equal(w.placeFloorRange(4, 14, 18).ok, true);
+
+  const shRes = w.placeShaft(14, false, [1, 2]);
+  assert.equal(shRes.ok, true);
+  // Extend top from 2F to 4F succeeds
+  const ext4 = w.extendShaftToFloor(shRes.shaft.id, 4);
+  assert.equal(ext4.ok, true);
+  assert.deepEqual(ext4.stops, [1, 2, 4]);
+  // Extend to unbuilt 6F fails
+  assert.equal(w.extendShaftToFloor(shRes.shaft.id, 6).ok, false);
+  // Shorten top from 4F to 3F succeeds
+  const short3 = w.extendShaftToFloor(shRes.shaft.id, 3);
+  assert.equal(short3.ok, true);
+  assert.deepEqual(short3.stops, [1, 2, 3]);
+  // Cannot shorten to or below minStop (1F)
+  assert.equal(w.extendShaftToFloor(shRes.shaft.id, 1).ok, false);
+});
