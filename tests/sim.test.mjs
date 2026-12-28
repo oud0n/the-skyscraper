@@ -145,3 +145,42 @@ test('Save/Load round-trip fidelity (JSON + localStorage) and corrupt input reje
   assert.throws(() => parseSaveJson(JSON.stringify({ version: 999 })), /未対応のセーブ版/);
   assert.throws(() => loadFromLocalStorage({ getItem: () => null }), /見つかりません/);
 });
+
+test('Structural support: upper floors require full lower-floor slab & cannot float', () => {
+  const w = createStarterTower(); // 1F lobby x=10..37
+
+  // Reject floating constructions without lower floor
+  assert.equal(w.placeUnit('office', 'S', 'std', 3, 12).ok, false);
+  assert.equal(w.placeUnit('office', 'S', 'std', 2, 8).ok, false); // overhangs left of x=10
+  assert.equal(w.placeFloor(3, 12, 6).ok, false);
+  assert.equal(w.placeLobby(9, 12, 6).ok, false);
+  assert.equal(w.placeLink('stairs', 2, 12, 1).ok, false);
+  assert.equal(w.placeShaft(14, false).ok, false); // only 1F exists at x=14
+
+  // Build bottom-up: 2F floor -> 3F office -> EV shaft (1F-2F) -> 1F-2F stairs
+  const f2 = w.placeFloor(2, 10, 6);
+  assert.equal(f2.ok, true);
+  assert.equal(w.placeUnit('office', 'S', 'std', 3, 10).ok, true);
+  const shRes = w.placeShaft(14, false);
+  assert.equal(shRes.ok, true);
+  assert.deepEqual(shRes.shaft.stops, [1, 2]);
+  // Cannot extend EV stop to unbuilt 5F
+  assert.equal(w.toggleShaftStop(shRes.shaft.id, 5).ok, false);
+  // Stairs from 1F to 2F succeed where 1F exists
+  assert.equal(w.placeLink('stairs', 1, 16, 1).ok, true);
+
+  // Demolition integrity: cannot remove lobby or slab supporting an upper floor
+  assert.equal(w.removeEntity('lobby', '1:10').ok, false);
+  assert.equal(w.removeEntity('slab', '2:10').ok, false); // supports 3F office
+  assert.equal(w.removeEntity('slab', '2:15').ok, true);  // empty top-most cell
+
+  // Built-in 21F sample tower must have full lower-floor support on every floor 2F..21F
+  const sample = createSample21Tower();
+  for (let fl = 2; fl <= 21; fl += 1) {
+    const slab = sample.floors[fl];
+    assert.ok(slab && slab.size > 0, `Expected structural slab on ${fl}F`);
+    for (const cx of slab) {
+      assert.ok(sample.floors[fl - 1]?.has(cx), `Floating cell detected at ${fl}F x=${cx}`);
+    }
+  }
+});

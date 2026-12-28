@@ -173,8 +173,10 @@ function renderInspector() {
       renderInspector();
       return;
     }
-    const candidateFloors = new Set([1, 8, 9, 10, 15, 21, ...sh.stops]);
-    for (const u of world.units) candidateFloors.add(u.floor);
+    const candidateFloors = new Set([
+      ...world.getSupportedFloorsAtX(sh.x),
+      ...sh.stops,
+    ]);
     const floors = Array.from(candidateFloors).sort((a, b) => b - a);
 
     const stopBtns = floors.map((fl) => {
@@ -312,14 +314,22 @@ function renderAllPanels() {
 
 // --- Hit testing & Canvas clicks ---
 
-function hitTest(floor, cell) {
-  // Priority: EV shaft -> Link -> Unit
+function hitTest(floor, cell, includeStructure = false) {
+  // Priority: EV shaft -> Link -> Unit (-> Lobby -> Slab when demolishing)
   const sh = world.shafts.find((s) => s.x === cell && floor >= Math.min(...s.stops, 1) && floor <= Math.max(...s.stops, 2));
   if (sh) return { kind: 'shaft', id: sh.id };
   const lk = world.links.find((l) => cell >= l.x && cell < l.x + 2 && (floor === l.fromFloor || floor === l.toFloor));
   if (lk) return { kind: 'link', id: lk.id };
   const u = world.units.find((x) => x.floor === floor && cell >= x.x && cell < x.x + unitWidthCells(x.use, x.size));
   if (u) return { kind: 'unit', id: u.id };
+  if (includeStructure) {
+    if ((world.lobbies[floor] || []).includes(cell)) {
+      return { kind: 'lobby', id: `${floor}:${cell}` };
+    }
+    if (world.floors[floor]?.has(cell)) {
+      return { kind: 'slab', id: `${floor}:${cell}` };
+    }
+  }
   return null;
 }
 
@@ -327,14 +337,14 @@ function handleCanvasClick(floor, cell) {
   if (floor < 1 || floor > MAX_FLOOR || cell < 0 || cell >= GRID_WIDTH_CELLS) return;
 
   if (uiState.tool === 'inspect') {
-    uiState.selected = hitTest(floor, cell);
+    uiState.selected = hitTest(floor, cell, false);
     if (uiState.selected) switchTab('inspect');
     renderAllPanels();
     return;
   }
 
   if (uiState.tool === 'demolish') {
-    const hit = hitTest(floor, cell);
+    const hit = hitTest(floor, cell, true);
     if (!hit) {
       showBanner('撤去できる対象がありません', 'warn');
       return;
@@ -343,14 +353,16 @@ function handleCanvasClick(floor, cell) {
     if (!res.ok) showBanner(res.error, 'error');
     else {
       if (uiState.selected?.id === hit.id) uiState.selected = null;
-      showBanner('撤去しました');
+      showBanner(hit.kind === 'slab' ? '空き床を撤去しました' : '撤去しました');
       renderAllPanels();
     }
     return;
   }
 
   let res;
-  if (uiState.tool === 'lobby') {
+  if (uiState.tool === 'floor') {
+    res = world.placeFloor(floor, cell, 6);
+  } else if (uiState.tool === 'lobby') {
     res = world.placeLobby(floor, cell, 6);
   } else if (USE_DEFS[uiState.tool]) {
     res = world.placeUnit(uiState.tool, uiState.size, uiState.grade, floor, cell);

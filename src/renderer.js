@@ -156,7 +156,7 @@ export class TowerRenderer {
 
     // 10. Placement hover ghost
     if (uiState.hover && uiState.tool !== 'inspect') {
-      this._drawHoverGhost(ctx, uiState);
+      this._drawHoverGhost(ctx, world, uiState);
     }
   }
 
@@ -265,6 +265,16 @@ export class TowerRenderer {
         // Interior corridor backdrop
         ctx.fillStyle = sky.nightFactor > 0.5 ? '#262b38' : '#dcdde2';
         ctx.fillRect(rx, yTop + 3, rw, this.floorH - 5);
+        // Subtle architectural curtain-wall pillars on empty floor spans
+        ctx.strokeStyle = sky.nightFactor > 0.5 ? 'rgba(130, 145, 175, 0.14)' : 'rgba(90, 102, 120, 0.14)';
+        ctx.lineWidth = 1;
+        for (let cx = s + 2; cx <= e; cx += 4) {
+          const px = this.cellToX(cx);
+          ctx.beginPath();
+          ctx.moveTo(px, yTop + 3);
+          ctx.lineTo(px, yTop + this.floorH - 3);
+          ctx.stroke();
+        }
         // Subtle architectural ceiling + structural slab floor
         ctx.fillStyle = '#474e5d';
         ctx.fillRect(rx, yTop, rw, 3);
@@ -596,29 +606,49 @@ export class TowerRenderer {
     }
   }
 
-  _drawHoverGhost(ctx, uiState) {
+  _drawHoverGhost(ctx, world, uiState) {
     const { floor, cell } = uiState.hover;
     if (floor < 1 || floor > MAX_FLOOR || cell < 0 || cell >= GRID_WIDTH_CELLS) return;
-    let wCells = 1;
-    let hFloors = 1;
-    if (USE_DEFS[uiState.tool]) {
-      const sz = USE_DEFS[uiState.tool].supportsSize ? uiState.size : 'S';
-      wCells = unitWidthCells(uiState.tool, sz);
-    } else if (uiState.tool === 'lobby') {
-      wCells = 6;
-    } else if (['stairs', 'escUp', 'escDown'].includes(uiState.tool)) {
-      wCells = 2;
-      hFloors = 2;
-    }
-    const rx = this.cellToX(cell);
-    const ry = this.floorToTopY(floor + hFloors - 1);
-    const rw = wCells * this.cellW;
-    const rh = hFloors * this.floorH;
 
-    ctx.fillStyle = uiState.tool === 'demolish' ? 'rgba(180, 50, 65, 0.30)' : 'rgba(90, 170, 195, 0.32)';
+    if (uiState.tool === 'demolish') {
+      const rx = this.cellToX(cell);
+      const ry = this.floorToTopY(floor);
+      ctx.fillStyle = 'rgba(180, 50, 65, 0.30)';
+      ctx.fillRect(rx, ry, this.cellW, this.floorH);
+      ctx.strokeStyle = '#e56b7a';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(rx + 0.5, ry + 0.5, this.cellW - 1, this.floorH - 1);
+      return;
+    }
+
+    const check = world.canPlace(uiState.tool, floor, cell, {
+      size: uiState.size,
+      grade: uiState.grade,
+    });
+    const baseFloor = check.baseFloor ?? floor;
+    const rx = this.cellToX(cell);
+    const ry = this.floorToTopY(baseFloor + check.height - 1);
+    const rw = check.width * this.cellW;
+    const rh = check.height * this.floorH;
+
+    ctx.fillStyle = check.ok ? 'rgba(90, 170, 195, 0.32)' : 'rgba(205, 62, 76, 0.32)';
     ctx.fillRect(rx, ry, rw, rh);
-    ctx.strokeStyle = uiState.tool === 'demolish' ? '#e56b7a' : '#86bac8';
+    ctx.strokeStyle = check.ok ? '#86bac8' : '#ef6f7c';
     ctx.lineWidth = 1.5;
     ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+
+    if (!check.ok && check.reason) {
+      ctx.font = '600 10px -apple-system, sans-serif';
+      const label = check.reason;
+      const tw = ctx.measureText(label).width + 10;
+      const lx = Math.min(this.viewW - tw - 6, Math.max(this.rulerW + 4, rx));
+      const ly = Math.max(4, ry - 18);
+      ctx.fillStyle = 'rgba(32, 18, 22, 0.86)';
+      ctx.fillRect(lx, ly, tw, 16);
+      ctx.fillStyle = '#ffb5be';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, lx + 5, ly + 8);
+    }
   }
 }

@@ -177,6 +177,46 @@ export class TowerWorld {
 
   // --- Spatial / Floor helpers ---
 
+  hasSlabRange(floor, xStart, width) {
+    if (floor < 1 || floor > MAX_FLOOR) return false;
+    if (xStart < 0 || xStart + width > GRID_WIDTH_CELLS) return false;
+    const slab = this.floors[floor];
+    if (!slab) return false;
+    for (let cx = xStart; cx < xStart + width; cx += 1) {
+      if (!slab.has(cx)) return false;
+    }
+    return true;
+  }
+
+  hasLowerSupport(floor, xStart, width) {
+    if (floor < 1 || floor > MAX_FLOOR) return false;
+    if (xStart < 0 || xStart + width > GRID_WIDTH_CELLS) return false;
+    if (floor === 1) return true;
+    return this.hasSlabRange(floor - 1, xStart, width);
+  }
+
+  resolveFloorCells(floor, x, width = 6) {
+    if (floor < 1 || floor > MAX_FLOOR) {
+      return { ok: false, cells: [], error: `階数が範囲外です（1〜${MAX_FLOOR}F）` };
+    }
+    if (x < 0 || x >= GRID_WIDTH_CELLS) {
+      return { ok: false, cells: [], error: '盤面の外にはみ出しています' };
+    }
+    if (floor >= 2 && !this.hasLowerSupport(floor, x, 1)) {
+      return { ok: false, cells: [], error: `下の階（${floor - 1}F）に床がないため建設できません` };
+    }
+    const xEnd = Math.min(GRID_WIDTH_CELLS, x + width);
+    const cells = [];
+    for (let cx = x; cx < xEnd; cx += 1) {
+      if (floor >= 2 && !this.hasLowerSupport(floor, cx, 1)) break;
+      cells.push(cx);
+    }
+    if (cells.length === 0) {
+      return { ok: false, cells: [], error: `下の階（${floor - 1}F）に床がないため建設できません` };
+    }
+    return { ok: true, cells };
+  }
+
   ensureFloorSlab(floor, xStart, width) {
     if (!this.floors[floor]) this.floors[floor] = new Set();
     let added = 0;
@@ -225,29 +265,48 @@ export class TowerWorld {
 
   // --- Construction & Editing Actions ---
 
+  placeFloor(floor, x, width = 6, { free = false } = {}) {
+    const resolved = this.resolveFloorCells(floor, x, width);
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    const existing = this.floors[floor] || new Set();
+    const newCells = resolved.cells.filter((cx) => !existing.has(cx));
+    if (newCells.length === 0) {
+      return { ok: false, error: 'すでに床が敷設されています' };
+    }
+    const cost = free ? 0 : newCells.length * EQUIP_COSTS.floorCell.build;
+    if (this.ownerCash < cost) return { ok: false, error: `資金不足です（必要 ${cost}）` };
+    this.ownerCash -= cost;
+    if (!this.floors[floor]) this.floors[floor] = new Set();
+    for (const cx of newCells) {
+      this.floors[floor].add(cx);
+    }
+    this.refreshValuation();
+    return { ok: true, cost, cells: newCells };
+  }
+
   placeLobby(floor, x, width = 6, { free = false } = {}) {
     if (!LOBBY_FLOORS.has(floor)) {
       return { ok: false, error: `ロビーは ${Array.from(LOBBY_FLOORS).join('・')} 階のみ設置可能です` };
     }
-    const xEnd = Math.min(GRID_WIDTH_CELLS, x + width);
-    const xStart = Math.max(0, x);
+    const resolved = this.resolveFloorCells(floor, x, width);
+    if (!resolved.ok) return { ok: false, error: resolved.error };
     if (!this.lobbies[floor]) this.lobbies[floor] = [];
     const existing = new Set(this.lobbies[floor]);
-    let newCells = 0;
-    for (let cx = xStart; cx < xEnd; cx += 1) {
-      if (!existing.has(cx)) newCells += 1;
-    }
-    if (newCells === 0) return { ok: false, error: 'すでにロビーが設置されています' };
-    const cost = free ? 0 : newCells * EQUIP_COSTS.lobbyCell.build;
+    const newCells = resolved.cells.filter((cx) => !existing.has(cx));
+    if (newCells.length === 0) return { ok: false, error: 'すでにロビーが設置されています' };
+    const cost = free ? 0 : newCells.length * EQUIP_COSTS.lobbyCell.build;
     if (this.ownerCash < cost) return { ok: false, error: `資金不足です（必要 ${cost}）` };
     this.ownerCash -= cost;
-    for (let cx = xStart; cx < xEnd; cx += 1) {
-      if (!existing.has(cx)) this.lobbies[floor].push(cx);
+    for (const cx of newCells) {
+      this.lobbies[floor].push(cx);
     }
     this.lobbies[floor].sort((a, b) => a - b);
-    this.ensureFloorSlab(floor, xStart, xEnd - xStart);
+    if (!this.floors[floor]) this.floors[floor] = new Set();
+    for (const cx of resolved.cells) {
+      this.floors[floor].add(cx);
+    }
     this.refreshValuation();
-    return { ok: true, cost };
+    return { ok: true, cost, cells: newCells };
   }
 
   placeUnit(use, size, grade, floor, x, { free = false, occupied = true, customAskPrice = null } = {}) {
@@ -261,6 +320,9 @@ export class TowerWorld {
     if (floor < 1 || floor > MAX_FLOOR) return { ok: false, error: `階数が範囲外です（1〜${MAX_FLOOR}F）` };
     const w = unitWidthCells(use, effSize);
     if (x < 0 || x + w > GRID_WIDTH_CELLS) return { ok: false, error: '盤面の外にはみ出しています' };
+    if (floor >= 2 && !this.hasLowerSupport(floor, x, w)) {
+      return { ok: false, error: `下の階（${floor - 1}F）に床がないため建設できません` };
+    }
 
     // Check overlap with existing units on same floor
     for (const u of this.units) {
@@ -301,7 +363,7 @@ export class TowerWorld {
       lastReason: '稼働中',
     };
     this.units.push(unit);
-    // Bridge floor slab toward nearest shaft on same floor so player doesn't get stuck by 1-cell gaps
+    // Bridge floor slab toward nearest shaft on same floor only where supported by floor below
     this._connectSlabToNearestShaft(floor, x, w);
     this.refreshValuation();
     return { ok: true, unit, cost: buildCost };
@@ -331,7 +393,18 @@ export class TowerWorld {
     }
     const lo = Math.min(x, bestX);
     const hi = Math.max(x + w - 1, bestX);
-    this.ensureFloorSlab(floor, lo, hi - lo + 1);
+    if (this.hasLowerSupport(floor, lo, hi - lo + 1)) {
+      this.ensureFloorSlab(floor, lo, hi - lo + 1);
+    }
+  }
+
+  getSupportedFloorsAtX(x) {
+    const floors = [];
+    for (let fl = 1; fl <= MAX_FLOOR; fl += 1) {
+      if (!this.hasSlabRange(fl, x, 1)) break;
+      floors.push(fl);
+    }
+    return floors;
   }
 
   placeShaft(x, serviceOnly = false, stops = null, { free = false } = {}) {
@@ -339,16 +412,28 @@ export class TowerWorld {
     if (this.shafts.some((s) => Math.abs(s.x - x) < 2)) {
       return { ok: false, error: '他のEVシャフトと間隔（2セル以上）が必要です' };
     }
+    if (!this.hasSlabRange(1, x, 1)) {
+      return { ok: false, error: '1Fにロビーまたは床がある位置にEVを設置してください' };
+    }
+
+    const supportedFloors = this.getSupportedFloorsAtX(x);
+    let initialStops;
+    if (stops) {
+      initialStops = Array.from(new Set(stops)).sort((a, b) => a - b);
+      for (const fl of initialStops) {
+        if (!this.hasSlabRange(fl, x, 1) || (fl >= 2 && !this.hasLowerSupport(fl, x, 1))) {
+          return { ok: false, error: `${fl}Fのこの位置には床がないためEVを設置できません` };
+        }
+      }
+    } else {
+      initialStops = supportedFloors;
+    }
+    if (initialStops.length < 2) {
+      return { ok: false, error: 'EV設置にはこの位置に2F以上の床が必要です（先に「フロア」で上階を作成してください）' };
+    }
+
     const cost = free ? 0 : (serviceOnly ? EQUIP_COSTS.evSvc.build : EQUIP_COSTS.evPass.build);
     if (this.ownerCash < cost) return { ok: false, error: `資金不足です（必要 ${cost}）` };
-
-    const activeFloors = new Set([1]);
-    for (const fl of Object.keys(this.floors)) {
-      if (this.floors[fl].size > 0) activeFloors.add(Number(fl));
-    }
-    const initialStops = stops
-      ? Array.from(new Set(stops)).sort((a, b) => a - b)
-      : Array.from(activeFloors).sort((a, b) => a - b);
 
     this.ownerCash -= cost;
     const shaft = {
@@ -362,9 +447,6 @@ export class TowerWorld {
     };
     this._ensureShaftRuntime(shaft);
     this.shafts.push(shaft);
-    for (const fl of initialStops) {
-      this.ensureFloorSlab(fl, Math.max(0, x - 1), 3);
-    }
     this.refreshValuation();
     return { ok: true, shaft, cost };
   }
@@ -378,9 +460,12 @@ export class TowerWorld {
       if (sh.stops.length <= 2) return { ok: false, error: 'EVには最低2つの停車階が必要です' };
       sh.stops.splice(idx, 1);
     } else {
+      const supported = this.getSupportedFloorsAtX(sh.x);
+      if (!supported.includes(floor)) {
+        return { ok: false, error: `${floor}Fまで床が繋がっていないため停車階にできません（下の階からフロアを建設してください）` };
+      }
       sh.stops.push(floor);
       sh.stops.sort((a, b) => a - b);
-      this.ensureFloorSlab(floor, Math.max(0, sh.x - 1), 3);
     }
     // Invalidate stale wait history on modified shaft
     sh.history = {};
@@ -394,18 +479,27 @@ export class TowerWorld {
     const passShafts = this.shafts.filter((s) => !s.serviceOnly);
     if (passShafts.length < 2) return { ok: false, error: '標準EVが2基以上必要です' };
     const [ev0, ev1] = passShafts;
+    let stops0;
+    let stops1;
     if (preset === 'A') {
-      ev0.stops = [1, 9];
-      ev1.stops = [9, 21];
+      stops0 = [1, 9];
+      stops1 = [9, 21];
     } else if (preset === 'B') {
-      ev0.stops = [1, 9];
-      ev1.stops = [1, 21];
+      stops0 = [1, 9];
+      stops1 = [1, 21];
     } else if (preset === 'C') {
-      ev0.stops = [1, 9, 21];
-      ev1.stops = [1, 9, 21];
+      stops0 = [1, 9, 21];
+      stops1 = [1, 9, 21];
     } else {
       return { ok: false, error: '不明なプリセット' };
     }
+    const sup0 = this.getSupportedFloorsAtX(ev0.x);
+    const sup1 = this.getSupportedFloorsAtX(ev1.x);
+    if (!stops0.every((fl) => sup0.includes(fl)) || !stops1.every((fl) => sup1.includes(fl))) {
+      return { ok: false, error: 'プリセット適用には9F・21Fまで床が繋がっている必要があります' };
+    }
+    ev0.stops = stops0;
+    ev1.stops = stops1;
     for (const sh of [ev0, ev1]) {
       sh.history = {};
       this._ensureShaftRuntime(sh);
@@ -419,6 +513,9 @@ export class TowerWorld {
     // kind: 'stairs' (bidirectional floor <-> floor+1) or 'esc' (unidirectional)
     if (floor < 1 || floor >= MAX_FLOOR) return { ok: false, error: `設置可能階は 1〜${MAX_FLOOR - 1}F です` };
     if (x < 0 || x + 2 > GRID_WIDTH_CELLS) return { ok: false, error: '盤面の外にはみ出しています' };
+    if (!this.hasSlabRange(floor, x, 2)) {
+      return { ok: false, error: `${floor}Fのこの位置に床がないため設置できません（先に床を敷設してください）` };
+    }
     const fromFloor = direction >= 0 ? floor : floor + 1;
     const toFloor = direction >= 0 ? floor + 1 : floor;
 
@@ -427,7 +524,9 @@ export class TowerWorld {
     );
     if (dup) return { ok: false, error: '同じ位置に同設備がすでにあります' };
 
-    const cost = free ? 0 : (kind === 'stairs' ? EQUIP_COSTS.stairs.build : EQUIP_COSTS.escUp.build);
+    const upperMissing = this._countMissingSlab(floor + 1, x, 2);
+    const baseCost = kind === 'stairs' ? EQUIP_COSTS.stairs.build : EQUIP_COSTS.escUp.build;
+    const cost = free ? 0 : baseCost + upperMissing * EQUIP_COSTS.floorCell.build;
     if (this.ownerCash < cost) return { ok: false, error: `資金不足です（必要 ${cost}）` };
     this.ownerCash -= cost;
 
@@ -439,12 +538,81 @@ export class TowerWorld {
       toFloor,
     };
     this.links.push(link);
-    this.ensureFloorSlab(floor, x, 2);
     this.ensureFloorSlab(floor + 1, x, 2);
     this._connectSlabToNearestShaft(floor, x, 2);
     this._connectSlabToNearestShaft(floor + 1, x, 2);
     this.refreshValuation();
     return { ok: true, link, cost };
+  }
+
+  canPlace(tool, floor, x, { size = 'M', grade = 'std' } = {}) {
+    if (floor < 1 || floor > MAX_FLOOR || x < 0 || x >= GRID_WIDTH_CELLS) {
+      return { ok: false, width: 1, height: 1, reason: '範囲外' };
+    }
+    if (tool === 'floor') {
+      const r = this.resolveFloorCells(floor, x, 6);
+      if (!r.ok) return { ok: false, width: Math.min(6, GRID_WIDTH_CELLS - x), height: 1, reason: r.error };
+      const existing = this.floors[floor] || new Set();
+      const hasNew = r.cells.some((cx) => !existing.has(cx));
+      return { ok: hasNew, width: r.cells.length, height: 1, reason: hasNew ? '' : '敷設済み' };
+    }
+    if (tool === 'lobby') {
+      if (!LOBBY_FLOORS.has(floor)) {
+        return { ok: false, width: Math.min(6, GRID_WIDTH_CELLS - x), height: 1, reason: 'ロビー設置不可階' };
+      }
+      const r = this.resolveFloorCells(floor, x, 6);
+      if (!r.ok) return { ok: false, width: Math.min(6, GRID_WIDTH_CELLS - x), height: 1, reason: r.error };
+      const existing = new Set(this.lobbies[floor] || []);
+      const hasNew = r.cells.some((cx) => !existing.has(cx));
+      return { ok: hasNew, width: r.cells.length, height: 1, reason: hasNew ? '' : '設置済み' };
+    }
+    if (USE_DEFS[tool]) {
+      const def = USE_DEFS[tool];
+      const effSize = def.supportsSize ? size : 'S';
+      const w = unitWidthCells(tool, effSize);
+      if (floor === 1 && tool !== 'security') {
+        return { ok: false, width: w, height: 1, reason: '1Fはロビー/警備室専用' };
+      }
+      if (x + w > GRID_WIDTH_CELLS) return { ok: false, width: w, height: 1, reason: '盤面外' };
+      if (floor >= 2 && !this.hasLowerSupport(floor, x, w)) {
+        return { ok: false, width: w, height: 1, reason: `${floor - 1}Fの床が必要` };
+      }
+      for (const u of this.units) {
+        if (u.floor !== floor) continue;
+        const uw = unitWidthCells(u.use, u.size);
+        if (!(x + w <= u.x || u.x + uw <= x)) {
+          return { ok: false, width: w, height: 1, reason: '他区画と重複' };
+        }
+      }
+      return { ok: true, width: w, height: 1, reason: '' };
+    }
+    if (tool === 'evPass' || tool === 'evSvc') {
+      if (x < 1 || x >= GRID_WIDTH_CELLS - 1) return { ok: false, width: 1, height: 1, reason: '範囲外' };
+      if (this.shafts.some((s) => Math.abs(s.x - x) < 2)) {
+        return { ok: false, width: 1, height: 1, reason: 'EV間隔不足' };
+      }
+      const supported = this.getSupportedFloorsAtX(x);
+      if (supported.length < 2) {
+        return { ok: false, width: 1, height: 1, reason: '2F以上の床が必要' };
+      }
+      return { ok: true, width: 1, height: supported.length, baseFloor: 1, reason: '' };
+    }
+    if (['stairs', 'escUp', 'escDown'].includes(tool)) {
+      if (floor >= MAX_FLOOR || x + 2 > GRID_WIDTH_CELLS) {
+        return { ok: false, width: 2, height: 2, reason: '範囲外' };
+      }
+      if (!this.hasSlabRange(floor, x, 2)) {
+        return { ok: false, width: 2, height: 2, reason: `${floor}Fの床が必要` };
+      }
+      const kind = tool === 'stairs' ? 'stairs' : 'esc';
+      const fromFloor = tool === 'escDown' ? floor + 1 : floor;
+      const toFloor = tool === 'escDown' ? floor : floor + 1;
+      const dup = this.links.some(
+        (l) => l.kind === kind && l.x === x && l.fromFloor === fromFloor && l.toFloor === toFloor
+      );
+      return { ok: !dup, width: 2, height: 2, reason: dup ? '設置済み' : '' };
+    }
+    return { ok: true, width: 1, height: 1, reason: '' };
   }
 
   setUnitAskPrice(unitId, newAskPrice) {
@@ -488,6 +656,34 @@ export class TowerWorld {
       const idx = this.links.findIndex((l) => l.id === id);
       if (idx < 0) return { ok: false, error: '設備が見つかりません' };
       this.links.splice(idx, 1);
+      this.refreshValuation();
+      return { ok: true };
+    }
+    if (kind === 'lobby') {
+      return { ok: false, error: 'ロビーは建物の要となるため撤去できません' };
+    }
+    if (kind === 'slab') {
+      const [flStr, cxStr] = String(id).split(':');
+      const fl = Number(flStr);
+      const cx = Number(cxStr);
+      const slab = this.floors[fl];
+      if (!slab || !slab.has(cx)) return { ok: false, error: '床が見つかりません' };
+      if ((this.lobbies[fl] || []).includes(cx)) {
+        return { ok: false, error: 'ロビーは建物の要となるため撤去できません' };
+      }
+      if (fl < MAX_FLOOR && this.floors[fl + 1]?.has(cx)) {
+        return { ok: false, error: `上の階（${fl + 1}F）を支えているため床を撤去できません` };
+      }
+      if (this.units.some((u) => u.floor === fl && cx >= u.x && cx < u.x + unitWidthCells(u.use, u.size))) {
+        return { ok: false, error: '区画が置かれている床は先に区画を撤去してください' };
+      }
+      if (this.shafts.some((s) => s.x === cx && fl >= Math.min(...s.stops) && fl <= Math.max(...s.stops))) {
+        return { ok: false, error: 'EVシャフトが通っている床は撤去できません' };
+      }
+      if (this.links.some((l) => (l.fromFloor === fl || l.toFloor === fl) && cx >= l.x && cx < l.x + 2)) {
+        return { ok: false, error: '階段・エスカレーターが接続している床は撤去できません' };
+      }
+      slab.delete(cx);
       this.refreshValuation();
       return { ok: true };
     }
@@ -1439,6 +1635,10 @@ export function createSample21Tower() {
 
   // 1F Ground Lobby (40 cells -> 720 pax demand cap)
   w.placeLobby(1, 4, 40, { free: true });
+  // Continuous structural floor slabs 2F..21F (supported full-width from 1F up)
+  for (let fl = 2; fl <= 21; fl += 1) {
+    w.ensureFloorSlab(fl, 4, 40);
+  }
   // 9F Sky Lobby
   w.placeLobby(9, 4, 40, { free: true });
 
@@ -1452,8 +1652,6 @@ export function createSample21Tower() {
   w.placeUnit('shop', 'M', 'high', 9, 24, { free: true });
 
   // 8F & 10F Hotels (connected to 9F via stairs initially -> try upgrading to Escalators!)
-  w.ensureFloorSlab(8, 6, 38);
-  w.ensureFloorSlab(10, 6, 38);
   w.placeLink('stairs', 8, 10, 1, { free: true });
   w.placeLink('stairs', 9, 10, 1, { free: true });
   w.placeUnit('hotel', 'M', 'high', 8, 16, { free: true });
@@ -1462,7 +1660,6 @@ export function createSample21Tower() {
   w.placeUnit('hotel', 'M', 'lux', 10, 22, { free: true });
 
   // 21F Upper Offices + Luxury Condos + Security Room
-  w.ensureFloorSlab(21, 4, 40);
   w.placeUnit('office', 'M', 'std', 21, 5, { free: true });
   w.placeUnit('office', 'M', 'high', 21, 16, { free: true });
   w.placeUnit('office', 'L', 'high', 21, 22, { free: true });
