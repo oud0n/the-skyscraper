@@ -1,3 +1,4 @@
+import {drawLines,waitColor} from './signals.js';
 import { previewRoom, linkCost } from './access.js';
 /**
  * Original 2D Architectural Cutaway Canvas Renderer.
@@ -225,7 +226,8 @@ export class TowerRenderer {
     }
 
     // 9. Miniature People (walking, queuing, riding stairs/escalators)
-    this._drawAgents(ctx, world.agents);
+    const queued=drawLines(this,world);
+    this._drawAgents(ctx,world.agents.filter(a=>!queued.has(a)),world.timeSec);
 
     this._drawAccess(ctx, uiState);
 
@@ -636,19 +638,6 @@ export class TowerRenderer {
       ctx.fillStyle = sh.serviceOnly ? 'rgba(218, 166, 84, 0.35)' : 'rgba(134, 186, 200, 0.32)';
       ctx.fillRect(sx + 2, fy + 6, sw - 4, this.floorH - 9);
 
-      // Waiting queue count indicator
-      const qUp = sh.queues?.[`${fl}:1`]?.reduce((a, b) => a + b.size, 0) || 0;
-      const qDn = sh.queues?.[`${fl}:-1`]?.reduce((a, b) => a + b.size, 0) || 0;
-      const qTot = qUp + qDn;
-      if (qTot > 0) {
-        ctx.fillStyle = qTot > 16 ? '#c9384a' : qTot > 8 ? '#c96f16' : '#2d5c6c';
-        ctx.fillRect(sx + sw + 2, fy + 4, 18, 12);
-        ctx.fillStyle = '#ffffff';
-        ctx.font = '600 9px -apple-system, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(qTot), sx + sw + 11, fy + 10);
-      }
     }
 
     // Moving EV Car!
@@ -670,7 +659,7 @@ export class TowerRenderer {
     ctx.strokeRect(sx + 2, carY, sw - 4, carH);
   }
 
-  _drawAgents(ctx, agents) {
+  _drawAgents(ctx, agents, now) {
     for (const ag of agents) {
       if (ag.state === 'ev_ride' || ag.state === 'shop_stay' || ag.state === 'done') continue;
       const px = this.cellToX(ag.x) + this.cellW * 0.5;
@@ -682,7 +671,7 @@ export class TowerRenderer {
       else if (ag.role === 'visitor' || ag.role === 'guest') color = '#2d7a64';
       else if (ag.role === 'service') color = '#c98824';
       // Shift color subtly if waiting impatiently
-      if (ag.state === 'queue' && ag.missed > 0) color = '#d63e4a';
+      if (ag.state === 'queue') color = waitColor(now-ag.joinTime);
 
       // Draw crisp miniature person silhouette (head + body; cart box for service; extra head for family!)
       ctx.fillStyle = color;
@@ -850,17 +839,34 @@ export class TowerRenderer {
       ctx.strokeRect(this.cellToX(a.u.x),this.floorToTopY(a.u.floor),
         this.cellW*unitWidthCells(a.u.use,a.u.size),this.floorH-2);
     }
-    for (const entry of state.access.values()) {
-      if (!entry.gaps.length) continue;
-      const x=px(entry.x), y=py(entry.u.floor);
-      ctx.fillStyle='#a23e08';
+    this.markers=[];
+    for(const entry of state.access.values()) {
+      const alert=entry.alerts?.[0];
+      if(!alert) continue;
+      const x=px(entry.x),y=py(entry.u.floor)-2;
+      if(x<this.rulerW || x>this.viewW || y<0 || y>this.viewH) continue;
+      const near=this.markers.find(m=>Math.abs(x-m.x)<21 && Math.abs(y-m.y)<21);
+      if(near) { near.entries.push(entry); continue; }
+      this.markers.push({x,y,entries:[entry]});
+    }
+    for(const {x,y,entries} of this.markers) {
+      const alert=entries.find(e=>e.alerts[0].red)?.alerts[0] || entries[0].alerts[0];
+      ctx.fillStyle=alert.red?'#b21d39':'#ffd85a';
+      ctx.strokeStyle=alert.red?'white':'#725221';
+      ctx.lineWidth=1.2;
       ctx.beginPath();
-      ctx.arc(x,y,9,0,Math.PI*2);
-      ctx.fill();
-      ctx.fillStyle='white';
-      ctx.font='bold 13px sans-serif';
-      ctx.textAlign='center';
-      ctx.fillText('!',x,y+4);
+      if(alert.red) ctx.roundRect(x-10,y-10,20,20,5);
+      else {ctx.moveTo(x,y-11);ctx.lineTo(x+11,y+9);ctx.lineTo(x-11,y+9);ctx.closePath();}
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle=alert.red?'white':'#302308';
+      ctx.font='bold 12px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+      if(entries.length===1 && alert.icon==='bin') {
+        ctx.fillRect(x-4,y,8,7);
+        ctx.fillRect(x-5,y-2,10,1.5);
+        ctx.fillRect(x-2,y-4,4,2);
+        ctx.fillStyle='#ffd85a';
+        ctx.fillRect(x-2,y+1,1,5); ctx.fillRect(x+1,y+1,1,5);
+      } else ctx.fillText(entries.length>1?String(entries.length):alert.icon,x,y+(alert.red?0:2));
     }
     ctx.restore();
   }

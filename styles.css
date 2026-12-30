@@ -414,3 +414,13 @@ summary { cursor:pointer; padding:5px 0; }
 #app.right #placement .handle { flex-wrap:wrap; }
 #app.right #placement { width:min(300px,42vw); }
 #app.right .side-sheet.folded { bottom:auto; }
+
+#save-slots { display:grid; gap:5px; margin:6px 0; }
+#save-slots button { text-align:left; font-size:12px; min-height:42px; overflow-wrap:anywhere; }
+#save-alert { position:absolute; top:var(--top); right:var(--r); z-index:2; color:var(--warning); background:var(--warning-bg); }
+#app.busy #save-alert { display:none; }
+#save-status { font-size:13px; padding:5px 0; }
+
+#floor-bounds { position:absolute; inset:var(--top) var(--r) var(--b) var(--l); pointer-events:none; }
+#app.stretching #access-strip, #app.stretching .status-banner, #app.stretching #save-alert { visibility:hidden; }
+#access-strip #access-result:hover { color:var(--on-accent); background:var(--accent); }
