@@ -1,3 +1,4 @@
+import { previewRoom, linkCost } from './access.js';
 /**
  * Original 2D Architectural Cutaway Canvas Renderer.
  * Features time-of-day sky lighting, glowing windows at dusk/night, miniature interiors,
@@ -13,6 +14,8 @@ import {
 } from './constants.js';
 import { unitWidthCells } from './valuation.js';
 
+const STOP_RADIUS = 6.5;
+
 export class TowerRenderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -21,7 +24,7 @@ export class TowerRenderer {
     this.cellW = 19;
     this.floorH = 34;
     this.rulerW = 44;
-    this.groundPad = 48;
+    this.groundPad = 114;
     this.scrollX = 0; // horizontal pan offset (when zoomed in)
     this.scrollY = 0; // pixels scrolled up from bottom (0 = ground at bottom)
     this.animTime = 0;
@@ -30,14 +33,26 @@ export class TowerRenderer {
   resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(320, Math.floor(rect.width));
-    const h = Math.max(240, Math.floor(rect.height));
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
     if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
     }
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const widthChanged = this.viewW && this.viewW !== w;
+    const center = widthChanged && (this.viewW/2 + this.rulerW/2 - this.baseOriginX + this.scrollX) / this.cellW;
+    const screenChanged = this.screenW !== window.innerWidth || this.screenH !== window.innerHeight;
+    this.screenW = window.innerWidth;
+    this.screenH = window.innerHeight;
     this.viewW = w;
+    if (this.viewH && h !== this.viewH && this.anchor) {
+      const prev = this.floorToTopY(this.anchor.u.floor);
+      // Preserve the selected floor on panel toggles, reframe on rotation or unfolding.
+      const desired = screenChanged ? h * 0.65 : prev;
+      const target = Math.max(0, Math.min(Math.max(4,desired), h - this.floorH * 2 - 4));
+      this.scrollY += this.viewH - h + target - prev;
+    }
     this.viewH = h;
     const usableW = w - this.rulerW - 24;
     const baseCellW = Math.max(14, Math.min(24, Math.floor(usableW / GRID_WIDTH_CELLS)));
@@ -45,6 +60,10 @@ export class TowerRenderer {
     this.floorH = Math.max(22, Math.round(34 * this.zoom));
     const gridW = this.cellW * GRID_WIDTH_CELLS;
     this.baseOriginX = this.rulerW + Math.max(12, Math.floor((usableW - gridW) / 2));
+    if (widthChanged) {
+      const focus = this.anchor?.x ?? (this.scrollX > 0 ? center : null);
+      if (focus != null) this.scrollX = this.baseOriginX + focus*this.cellW - (w + this.rulerW)/2;
+    }
     this.clampScroll();
   }
 
@@ -60,8 +79,11 @@ export class TowerRenderer {
   }
 
   clampScroll() {
-    this.scrollY = Math.max(0, Math.min(this.getMaxScroll(), this.scrollY));
-    this.scrollX = Math.max(0, Math.min(this.getMaxScrollX(), this.scrollX));
+    // Keep the same pan limits with drawers open or closed.
+    const edge = Math.min(this.viewW * .5, 380);
+    this.scrollY = Math.max(this.groundPad + this.floorH - this.viewH + 64,
+      Math.min(this.getMaxScroll() + 96, this.scrollY));
+    this.scrollX = Math.max(-edge, Math.min(this.getMaxScrollX()+edge, this.scrollX));
   }
 
   setZoom(nextZoom) {
@@ -112,14 +134,15 @@ export class TowerRenderer {
     return sx >= r.x - 4 && sx <= r.x + r.w + 4 && sy >= r.y - 4 && sy <= r.y + r.h + 4;
   }
 
-  hitTestShaftStopDot(world, sh, sx, sy) {
+  hitTestShaftStopDot(world, sh, sx, sy, directHit = false) {
+    const radius = directHit ? STOP_RADIUS : 10;
     const supported = world.getSupportedFloorsAtX(sh.x);
     const dotX = this.cellToX(sh.x) + this.cellW + 12;
     for (const fl of supported) {
       const dotY = this.floorToTopY(fl) + this.floorH * 0.5;
       const dx = sx - dotX;
       const dy = sy - dotY;
-      if (dx * dx + dy * dy <= 10 * 10) {
+      if (dx * dx + dy * dy <= radius * radius) {
         return fl;
       }
     }
@@ -149,6 +172,7 @@ export class TowerRenderer {
   }
 
   render(world, uiState, dtRealSec = 0.016) {
+    this.anchor = uiState.tracked;
     this.animTime += dtRealSec;
     this.resize();
     const ctx = this.ctx;
@@ -203,6 +227,8 @@ export class TowerRenderer {
     // 9. Miniature People (walking, queuing, riding stairs/escalators)
     this._drawAgents(ctx, world.agents);
 
+    this._drawAccess(ctx, uiState);
+
     // 10. Direct EV Shaft Controls (Stop Dots & Top Extension Handle) when selected in inspect mode
     if (uiState.mode === 'inspect' && uiState.selected?.kind === 'shaft') {
       const selSh = world.shafts.find((s) => s.id === uiState.selected.id);
@@ -212,8 +238,21 @@ export class TowerRenderer {
     }
 
     // 11. Placement Drag Range Preview OR Hover Ghost
-    if (uiState.rangeDrag) {
-      this._drawDragRangePreview(ctx, world, uiState);
+    const failed = uiState.pending?.error && uiState.pending.request;
+    if (failed && failed.end !== undefined && !uiState.rangeDrag) {
+      this._drawDragRangePreview(ctx, world, {
+        tool:failed.tool, floor:failed.floor, startCell:failed.cell, curCell:failed.end
+      },uiState.pending.error);
+    } else if (uiState.pending && !uiState.rangeDrag && uiState.hover?.cell===uiState.pending.request.cell &&
+        uiState.hover.floor===uiState.pending.request.floor && !uiState.pending.error) {
+      const q=uiState.pending;
+      ctx.fillStyle='rgba(90,170,195,.55)';
+      for (const [floor,cell] of q.added) ctx.fillRect(this.cellToX(cell), this.floorToTopY(floor)+this.floorH-5,this.cellW,5);
+      if (q.cells) {
+        for (const cell of q.cells) ctx.fillRect(this.cellToX(cell),this.floorToTopY(q.request.floor),this.cellW,this.floorH);
+      } else this._drawHoverGhost(ctx,world,uiState);
+    } else if (uiState.rangeDrag) {
+      this._drawDragRangePreview(ctx, world, uiState.rangeDrag);
     } else if (uiState.hover && uiState.mode !== 'inspect') {
       this._drawHoverGhost(ctx, world, uiState);
     }
@@ -675,7 +714,7 @@ export class TowerRenderer {
       if (dotY < -20 || dotY > this.viewH + 20) continue;
       const isStop = sh.stops.includes(fl);
       ctx.beginPath();
-      ctx.arc(dotX, dotY, 6.5, 0, Math.PI * 2);
+      ctx.arc(dotX, dotY, STOP_RADIUS, 0, Math.PI * 2);
       ctx.fillStyle = isStop ? '#33606f' : 'rgba(28, 33, 44, 0.85)';
       ctx.fill();
       ctx.lineWidth = 1.6;
@@ -725,8 +764,7 @@ export class TowerRenderer {
     }
   }
 
-  _drawDragRangePreview(ctx, world, uiState) {
-    const drag = uiState.rangeDrag;
+  _drawDragRangePreview(ctx, world, drag, error = null) {
     const isLobby = drag.tool === 'lobby';
     const lobbyOk = !isLobby || LOBBY_FLOORS.has(drag.floor);
     const resolved = lobbyOk
@@ -745,7 +783,7 @@ export class TowerRenderer {
     const existing = isLobby ? new Set(world.lobbies[drag.floor] || []) : (world.floors[drag.floor] || new Set());
     const newCount = cells.filter((cx) => !existing.has(cx)).length;
     const unitCost = isLobby ? 40 : 10;
-    const ok = resolved.ok && newCount > 0;
+    const ok = !error && resolved.ok && newCount > 0;
 
     ctx.fillStyle = ok ? 'rgba(90, 170, 195, 0.36)' : 'rgba(205, 62, 76, 0.34)';
     ctx.fillRect(rx, ry, rw, this.floorH);
@@ -755,7 +793,7 @@ export class TowerRenderer {
 
     const label = ok
       ? `${isLobby ? 'ロビー' : 'フロア'} +${newCount}セル（¥${(newCount * unitCost).toLocaleString()}）`
-      : (resolved.error || 'すでに敷設済み');
+      : (error || resolved.error || 'すでに敷設済み');
     this._drawCanvasPill(ctx, rx, ry - 20, label, !ok);
   }
 
@@ -773,6 +811,60 @@ export class TowerRenderer {
     ctx.textBaseline = 'middle';
     ctx.fillText(text, lx + 6, ly + 9.5);
   }
+
+  _drawAccess(ctx, state) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(this.rulerW, 0, this.viewW, this.viewH);
+    ctx.clip();
+    const px = x=>this.cellToX(x)+this.cellW/2;
+    const py = f=>this.floorToTopY(f)+this.floorH*.6;
+    const a = state.tracked;
+    if (a) {
+      ctx.fillStyle = 'rgba(0,105,113,.15)';
+      for (const [floor,x] of state.reachable) {
+        ctx.fillRect(this.cellToX(x),this.floorToTopY(floor),this.cellW,this.floorH);
+      }
+      const route = a.inbound || a.outbound;
+      const start = route === a.outbound && route ? [a.x,a.u.floor] : [route?.lobby ?? state.entry,1];
+      const points = [start];
+      for (const s of route?.steps || []) points.push([s.x,s.fromFloor],[s.x,s.toFloor]);
+      if (route) points.push(a.inbound ? [a.x,a.u.floor] : [route.lobby,1]);
+      ctx.beginPath();
+      for (const [x,f] of points) ctx.lineTo(px(x),py(f));
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#f7ffff';
+      ctx.stroke();
+      ctx.setLineDash([8,4]);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#006971';
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const [x,f] of [...points,[a.x,a.u.floor]]) {
+        ctx.beginPath();
+        ctx.arc(px(x),py(f),4,0,Math.PI*2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.strokeRect(this.cellToX(a.u.x),this.floorToTopY(a.u.floor),
+        this.cellW*unitWidthCells(a.u.use,a.u.size),this.floorH-2);
+    }
+    for (const entry of state.access.values()) {
+      if (!entry.gaps.length) continue;
+      const x=px(entry.x), y=py(entry.u.floor);
+      ctx.fillStyle='#a23e08';
+      ctx.beginPath();
+      ctx.arc(x,y,9,0,Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle='white';
+      ctx.font='bold 13px sans-serif';
+      ctx.textAlign='center';
+      ctx.fillText('!',x,y+4);
+    }
+    ctx.restore();
+  }
+
 
   _drawHoverGhost(ctx, world, uiState) {
     const { floor, cell } = uiState.hover;
@@ -797,6 +889,11 @@ export class TowerRenderer {
       size: uiState.size,
       grade: uiState.grade,
     });
+    if (!uiState.rangeDrag && uiState.pending?.error &&
+        floor===uiState.pending.request.floor && cell===uiState.pending.request.cell) {
+      check.ok=false;
+      check.reason=uiState.pending.error;
+    }
     const baseFloor = check.baseFloor ?? floor;
     const rx = this.cellToX(cell);
     const ry = this.floorToTopY(baseFloor + check.height - 1);
@@ -811,6 +908,28 @@ export class TowerRenderer {
 
     if (!check.ok && check.reason) {
       this._drawCanvasPill(ctx, rx, ry - 20, check.reason, true);
+    } else if (check.ok && USE_DEFS[tool] && tool !== 'security') {
+      const key = [tool, floor, cell, uiState.size].join('/');
+      if (this.previewKey !== key || this.previewMap !== uiState.access) {
+        this.previewKey = key;
+        this.previewMap = uiState.access;
+        this.preview = previewRoom(world,{use:tool,size:uiState.size,floor,x:cell});
+      }
+      if (this.preview.gaps.length) {
+        ctx.fillStyle = '#a14a06';
+        const label = '⚠ '+this.preview.gaps[0];
+        ctx.font='bold 12px sans-serif';
+        const width = ctx.measureText(label).width+16;
+        const left = Math.min(rx,this.viewW-width);
+        const top = Math.max(2,ry-25);
+        ctx.fillRect(left,top,width,22);
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label,left+8,top+11);
+      }
+    } else if (check.ok && ['stairs','escUp','escDown'].includes(tool)) {
+      this._drawCanvasPill(ctx,rx,ry-20,'床込み ¥'+linkCost(world,tool,floor,cell));
     }
   }
 }

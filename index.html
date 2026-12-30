@@ -2,19 +2,19 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>The Skyscraper — 経路設計と不動産価値</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div id="app">
-    <!-- Top Compact Status Bar -->
-    <header class="hud-bar" role="banner">
-      <div class="hud-group hud-clock-group">
-        <div class="clock-face" aria-label="ゲーム内時刻">
-          <span id="hud-day" class="hud-sub">第1期</span>
-          <span id="hud-clock" class="hud-num hud-time">07:50</span>
-        </div>
+    <header>
+      <button id="clock" aria-label="時刻と速度"><span id="hud-clock"></span> <b id="rate"></b></button>
+      <button id="btn-toggle-finance" title="経営・診断"><span id="hud-cash"></span> ▾</button>
+      <button id="btn-toggle-menu" aria-label="メニュー" aria-controls="menu-popover">☰</button>
+    </header>
+    <section id="time-panel" class="popup hidden">
+      <div class="handle"><strong id="hud-day"></strong>　再生速度</div>
         <div class="speed-controls" role="group" aria-label="再生速度">
           <button class="speed-btn" data-speed="0" title="一時停止 (Space)">一時停止</button>
           <button class="speed-btn active" data-speed="1" title="通常 (1)">1x</button>
@@ -22,50 +22,11 @@
           <button class="speed-btn" data-speed="10" title="10倍速 (3)">10x</button>
           <button class="speed-btn" data-speed="25" title="超高速 (4)">25x</button>
         </div>
-      </div>
 
-      <div class="hud-group hud-metrics">
-        <div class="metric-item">
-          <span class="metric-label">ランク</span>
-          <span id="hud-stars" class="metric-val hud-stars">★★☆☆</span>
-        </div>
-        <div class="metric-item">
-          <span class="metric-label">入居 / 上限</span>
-          <span id="hud-pop" class="metric-val hud-num">0 / 0</span>
-        </div>
-        <div class="metric-item">
-          <span class="metric-label">手元資金</span>
-          <span id="hud-cash" class="metric-val hud-num">¥0</span>
-        </div>
-        <div class="metric-item metric-primary">
-          <span class="metric-label">不動産価値</span>
-          <span id="hud-value" class="metric-val hud-num">¥0</span>
-        </div>
-      </div>
-
-      <div class="hud-group hud-actions">
-        <button id="btn-toggle-finance" class="action-btn" aria-expanded="false">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13h12M4 11V7M8 11V4M12 11V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>
-          <span>経営</span>
-        </button>
-        <button id="btn-toggle-menu" class="action-btn" aria-expanded="false" aria-controls="menu-popover">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>
-          <span>メニュー</span>
-        </button>
-      </div>
-    </header>
-
-    <!-- Main Full-Width Building Cutaway Stage -->
-    <main class="canvas-stage" aria-label="ビル断面ビュー">
-      <canvas id="tower-canvas"></canvas>
-
-      <!-- Non-blocking Floating Status Toast -->
-      <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
-
-      <!-- Menu Popover (Save / Load / Preset Switch) -->
-      <section id="menu-popover" class="menu-popover hidden" aria-label="保存とビル切替">
+    </section>
+      <section id="menu-popover" class="popup hidden" aria-label="保存とビル切替">
         <div class="popover-section">
-          <div class="popover-title">ビルの切替（最初から開始）</div>
+          <div class="popover-title handle">ビルの切替（最初から開始）</div>
           <div class="popover-row">
             <button id="btn-preset-sample21" class="menu-item-btn">
               <strong>21F サンプルビル</strong>
@@ -87,38 +48,61 @@
           </div>
           <input id="file-import" type="file" accept="application/json,.json" hidden />
         </div>
-      </section>
+        <div class="zoom-group" role="group" aria-label="表示倍率">
+          <button id="btn-zoom-out" class="zoom-btn" title="縮小 (−)">−</button>
+          <button id="btn-zoom-reset" class="zoom-btn zoom-label hud-num" title="標準倍率に戻す">100%</button>
+          <button id="btn-zoom-in" class="zoom-btn" title="拡大 (＋)">＋</button>
+        </div>
+
+    </section>
+    <!-- Main Full-Width Building Cutaway Stage -->
+    <div id="access-strip" hidden>
+      <button id="access-warning"></button><button id="access-resume"></button><button id="access-result"></button>
+      <button id="access-back">戻る</button><button id="restore-note">停車階を復元・構造変更で復元終了</button>
+    </div>
+    <dialog id="access-dialog">
+      <h3></h3><p></p><div id="access-options"></div>
+      <form method="dialog"><button>キャンセル</button></form>
+    </dialog>
+    <main class="canvas-stage" aria-label="ビル断面ビュー">
+      <canvas id="tower-canvas"></canvas>
+
+      <!-- Non-blocking Floating Status Toast -->
+      <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
 
       <!-- Contextual Slide-Over Sheet (opens ONLY when inspecting an item or viewing Finance) -->
       <aside id="side-sheet" class="side-sheet hidden" aria-label="詳細・経営パネル">
-        <div class="sheet-header">
+        <div class="sheet-header handle">
           <span id="sheet-title" class="sheet-title">詳細</span>
-          <button id="btn-close-sheet" class="icon-close-btn" title="閉じる (Esc)" aria-label="閉じる">✕</button>
+          <button id="pin" aria-pressed="false">固定</button><button id="fold-sheet" class="mini-btn">畳む</button><button id="btn-close-sheet" class="icon-close-btn" title="閉じる (Esc)" aria-label="閉じる">✕</button>
         </div>
         <div id="sheet-body" class="sheet-body"></div>
       </aside>
     </main>
 
-    <!-- Bottom Interactive Dock -->
-    <footer class="bottom-deck" role="region" aria-label="操作バー">
-      <!-- 1-Line Contextual Action Guide -->
-      <div id="action-guide" class="action-guide" aria-live="polite"></div>
 
-      <!-- Expandable Build Tray (visible only in 'build' mode) -->
-      <div id="build-tray" class="build-tray hidden" aria-label="建設メニュー">
-        <div class="tray-top">
+    <button id="plus" aria-label="建てる" title="建てる (B)">＋</button>
+      <div id="build-tray" class="drawer hidden" aria-label="建設メニュー">
+        <div class="tray-top handle">
           <div class="tray-tabs" role="tablist" aria-label="建設カテゴリ">
-            <button class="tray-tab active" data-cat="base" role="tab">土台（床・ロビー）</button>
-            <button class="tray-tab" data-cat="room" role="tab">部屋（テナント）</button>
-            <button class="tray-tab" data-cat="transit" role="tab">縦移動（EV・階段）</button>
+            <button class="tray-tab active" data-cat="base" role="tab">床</button>
+            <button class="tray-tab" data-cat="room" role="tab">部屋</button>
+            <button class="tray-tab" data-cat="transit" role="tab">移動</button>
           </div>
-          <button id="btn-close-tray" class="mini-btn" title="建設トレイを閉じて『みる』に戻る (Esc)">閉じる</button>
+          <button id="btn-close-tray" class="mini-btn" title="建設トレイを閉じて『見る』に戻る (Esc)">閉じる</button>
         </div>
 
         <div id="tray-items" class="tray-items"></div>
 
-        <div class="tray-detail">
-          <div id="tray-desc" class="tray-desc"></div>
+
+        <div id="action-guide"></div>
+        <button id="remove" class="mini-btn danger">撤去する対象を選ぶ</button>
+      </div>
+      <section id="placement" class="drawer hidden">
+        <div class="handle">
+          <button id="reselect">＋</button><strong id="tool-name"></strong>
+          <button id="more"></button><button id="cancel">取消</button>
+        </div>
           <div id="unit-options" class="tray-options hidden">
             <div class="opt-inline">
               <span class="opt-label">広さ</span>
@@ -137,36 +121,14 @@
               </div>
             </div>
           </div>
-          <div id="build-cost-preview" class="tray-cost hud-num"></div>
-        </div>
-      </div>
 
-      <!-- Primary 3-Mode Bar + Zoom Controls -->
-      <div class="primary-bar">
-        <div class="mode-group" role="group" aria-label="操作モード">
-          <button class="mode-btn active" data-mode="inspect" title="部屋やEVをクリックして確認・設定。ドラッグで画面移動 (Esc)">
-            <svg class="mode-ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12.5 12.5L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            <span class="mode-text"><strong>みる</strong><small>選択・設定・移動</small></span>
-          </button>
-          <button class="mode-btn" data-mode="build" title="床・部屋・EV・階段を選んで建設する (B)">
-            <svg class="mode-ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16h14M5 16V6l5-3 5 3v10M8.5 16v-4h3v4" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/></svg>
-            <span class="mode-text"><strong>たてる</strong><small>床・部屋・EV</small></span>
-          </button>
-          <button class="mode-btn mode-danger" data-mode="demolish" title="クリックした部屋・設備・最上の空き床を撤去する (D)">
-            <svg class="mode-ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12M7.5 6V4.5h5V6M6 6l.8 10.5h6.4L14 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
-            <span class="mode-text"><strong>こわす</strong><small>撤去</small></span>
-          </button>
-        </div>
-
-        <div class="zoom-group" role="group" aria-label="表示倍率">
-          <button id="btn-zoom-out" class="zoom-btn" title="縮小 (−)">−</button>
-          <button id="btn-zoom-reset" class="zoom-btn zoom-label hud-num" title="標準倍率に戻す">100%</button>
-          <button id="btn-zoom-in" class="zoom-btn" title="拡大 (＋)">＋</button>
-        </div>
-      </div>
-    </footer>
+        <div id="estimate" aria-live="polite"></div>
+        <button id="confirm-build">建設</button>
+        <details id="tool-info"><summary>設備と費用</summary>
+          <div id="tray-desc"></div><div id="build-cost-preview"></div>
+        </details>
+      </section>
   </div>
-
   <script type="module" src="./src/main.js"></script>
 </body>
 </html>

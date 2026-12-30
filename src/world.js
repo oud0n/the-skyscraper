@@ -75,6 +75,7 @@ export class TowerWorld {
     this.shafts = [];
     this.links = [];
     this.history = [];
+    this.lastReport = new Map();
     this.eventLog = [];
 
     // Dynamic daily state (rebuilt / reset cleanly on day start or load)
@@ -531,21 +532,19 @@ export class TowerWorld {
   applyStopPreset(preset) {
     const passShafts = this.shafts.filter((s) => !s.serviceOnly);
     if (passShafts.length < 2) return { ok: false, error: '標準EVが2基以上必要です' };
-    const [ev0, ev1] = passShafts;
-    let stops0;
-    let stops1;
-    if (preset === 'A') {
-      stops0 = [1, 9];
-      stops1 = [9, 21];
-    } else if (preset === 'B') {
-      stops0 = [1, 9];
-      stops1 = [1, 21];
-    } else if (preset === 'C') {
-      stops0 = [1, 9, 21];
-      stops1 = [1, 9, 21];
-    } else {
-      return { ok: false, error: '不明なプリセット' };
-    }
+    const stops = this.presetStops(preset);
+    if (!stops) return { ok:false, error:'不明なプリセット' };
+    return this.replaceStops(stops, preset);
+  }
+
+  presetStops(preset) {
+    if (!['A','B','C'].includes(preset)) return null;
+    return { A:[[1,9],[9,21]], B:[[1,9],[1,21]], C:[[1,9,21],[1,9,21]] }[preset];
+  }
+
+  replaceStops([stops0, stops1], preset) {
+    const [ev0, ev1] = this.shafts.filter(s=>!s.serviceOnly);
+    if (!ev1) return { ok:false, error:'標準EVが2基以上必要です' };
     const sup0 = this.getSupportedFloorsAtX(ev0.x);
     const sup1 = this.getSupportedFloorsAtX(ev1.x);
     if (!stops0.every((fl) => sup0.includes(fl)) || !stops1.every((fl) => sup1.includes(fl))) {
@@ -557,7 +556,7 @@ export class TowerWorld {
       sh.history = {};
       this._ensureShaftRuntime(sh);
     }
-    this._log(`停車階プリセット ${preset} を適用しました`);
+    this._log(preset === null ? '停車階を復元しました' : `停車階プリセット ${preset} を適用しました`);
     this.refreshValuation();
     return { ok: true };
   }
@@ -1110,6 +1109,12 @@ export class TowerWorld {
   }
 
   _advanceAfterStep(ag) {
+    // Only alighting or completing a link proves that the segment was used.
+    ag.traversed ??= [];
+    ag.traversed.push({ ...ag.route.steps[ag.stepIdx], arrived:this.timeSec });
+    const metric = this._ensureUnitMetric(ag.spec.homeUnitId);
+    metric.lastPath = ag.traversed.slice();
+    metric.lastStart = ag.spec.start;
     ag.stepIdx += 1;
     // Check optional evening transfer drop-in at any transfer floor with a visible shop!
     if (
@@ -1472,6 +1477,7 @@ export class TowerWorld {
           wait95: 60,
           missRate: 0,
           lateRate: 0,
+          noEntry: !isConnected,
           unconnectedRate: isConnected ? 0 : 1,
           fatigueAvg: minFat,
           serviceOkRate: svcRoutes.length > 0 ? 1 : 0,
@@ -1487,6 +1493,7 @@ export class TowerWorld {
           wait95: Math.round(w95 * 10) / 10,
           missRate: m.missed / nDone,
           lateRate: m.late / nDone,
+          noEntry: !isConnected,
           unconnectedRate: isConnected ? (m.unconnected / Math.max(1, m.trips)) : 1.0,
           fatigueAvg: m.fatigueN > 0 ? m.fatigueSum / m.fatigueN : 0,
           serviceOkRate: m.serviceTotal > 0 ? m.serviceOk / m.serviceTotal : 1.0,
@@ -1524,6 +1531,8 @@ export class TowerWorld {
     for (const u of this.units) {
       if (u.use === 'security') continue;
       const fact = facts[u.id];
+      const accessReason = fact.unconnectedRate < 0.5 ? '' :
+        fact.noEntry ? '決算時に1Fから到達不可' : '当期の未接続率50%以上';
       const isNoisy = hasNoisyNeighbor(u, this.units);
       const env = computeEnvScore(u, fact, { isNoisy, shopCount, securityRooms, starRank: this.starRank });
       const mod = valuationModifier(env);
@@ -1562,7 +1571,7 @@ export class TowerWorld {
             u.lastReason = fact.unconnectedRate >= 0.5 ? '未接続で撤退' : `来客不足で撤退（入店${fact.shopEntries}）`;
           } else {
             if (u.crimeDamagedQ === 0) cashIn += eff;
-            u.lastReason = bad ? `採算悪化・予告（入店${fact.shopEntries}）` : `好調（入店${fact.shopEntries}）`;
+            u.lastReason = bad ? (accessReason || `採算悪化・予告（入店${fact.shopEntries}）`) : `好調（入店${fact.shopEntries}）`;
           }
         } else {
           const bad = stress >= 100 || fact.unconnectedRate >= 0.5;
@@ -1582,7 +1591,7 @@ export class TowerWorld {
               cashIn += eff;
             }
             if (bad) {
-              const cause = fact.fatigueAvg > 40 ? '階段疲労' : fact.serviceOkRate < 0.8 ? '業務未達' : isNoisy ? '騒音' : '混雑/割高';
+              const cause = accessReason || (fact.fatigueAvg > 40 ? '階段疲労' : fact.serviceOkRate < 0.8 ? '業務未達' : isNoisy ? '騒音' : '混雑/割高');
               u.lastReason = `退去予告（主因: ${cause}）`;
             } else {
               u.lastReason = '良好';
@@ -1636,6 +1645,10 @@ export class TowerWorld {
       shopEntries: this.dayMetrics.shopEntriesTotal,
       abandonedPre: this.dayMetrics.abandonedPre,
     };
+    this.lastReport = new Map(this.units.map(u => [u.id, {
+      quarter:this.quarter, reason:u.lastReason, occupied:u.occupied, stress:u.lastStress,
+      metrics:this.dayMetrics.byUnit[u.id],
+    }]));
     this.history.push(summary);
     this._log(
       `第${this.quarter}期 決算: 収支 ${summary.cashNet >= 0 ? '+' : ''}${summary.cashNet} / 評価額 ${summary.realEstateValue.toLocaleString()} (退去${evictions}・入居${recruits}${crimeHits ? `・盗難${crimeHits}` : ''})`,

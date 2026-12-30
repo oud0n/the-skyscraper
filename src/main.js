@@ -1,9 +1,11 @@
+import { quote, commitQuote, linkUsage, Contacts, panelState } from './touch.js';
+import { sinceChange, reachableStops, accessMap, describeSteps, presetImpact, signature } from './access.js';
 /**
  * Browser UI Controller — Skyscraper-First Direct Manipulation & Clear Mode Guidance.
  */
 
 import {
-  EQUIP_COSTS,
+  EQUIP_COSTS, STAIR_UP_SEC, STAIR_DOWN_SEC, STAIR_INTERVAL_SEC, ESC_INTERVAL_SEC, ESC_TRAVEL_SEC,
   GRADE_PARAMS,
   GRID_WIDTH_CELLS,
   MAX_FLOOR,
@@ -83,7 +85,7 @@ const BUILD_CATALOG = [
     cat: 'transit',
     label: '標準EV',
     priceText: '¥2,000',
-    desc: '1Fから床が繋がっている階へ高速に縦移動。設置後「みる」でEVを選ぶと停車階や高さを直接変更できます。',
+    desc: '1Fから床が繋がっている階へ高速に移動。設置後「見る」でEVを選ぶと停車階や高さを直接変更できます。',
     icon: '<rect x="4" y="2" width="10" height="14" rx="1" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M9 5l-2 2.5h4L9 5zM9 13l-2-2.5h4L9 13z" fill="currentColor"/>',
   },
   {
@@ -133,20 +135,203 @@ const uiState = {
   selected: null, // { kind: 'unit'|'shaft'|'link', id }
   sheetMode: null, // null | 'inspect' | 'finance'
   financeTab: 'summary', // 'summary' | 'log'
-  menuOpen: false,
+  pending: null,
   hover: null,
   demolishPreview: '',
-  // Pointer interaction state
-  pointerDown: false,
-  pointerMode: null, // 'pan' | 'range' | 'shaft'
-  dragStartX: 0,
-  dragStartY: 0,
-  dragStartScrollX: 0,
-  dragStartScrollY: 0,
-  movedDuringDrag: false,
   rangeDrag: null, // { tool, floor, startCell, curCell }
   shaftDrag: null, // { shaftId, targetFloor }
 };
+
+// Inspection state is separate from the object being edited.
+let inspectedWorld, layoutKey, origin, comparison, trackedId, lastChange;
+let observations = new Map();
+const sheet = el('side-sheet');
+const content = el('sheet-body');
+const strip = el('access-strip');
+const dialog = el('access-dialog');
+
+function updateAccess() {
+  const key = signature(world);
+  if (world !== inspectedWorld) {
+    inspectedWorld = world;
+    pinned=false;
+    overlay=null;
+    uiState.pending=uiState.hover=uiState.selected=null;
+    abortDrag();
+    layoutKey = origin = comparison = trackedId = lastChange = null;
+    observations.clear();
+    uiState.access = new Map();
+    dialog.close();
+  }
+  if (layoutKey !== key) {
+    if (comparison && key !== comparison.key) comparison = null;
+    const next = accessMap(world);
+    uiState.reachable = reachableStops(world);
+    const fixed = [];
+    for (const [id, a] of next) {
+      const prev = uiState.access.get(id);
+      if (prev?.gaps.length && !a.gaps.length) fixed.push(a);
+      if (prev && ['gaps','inbound','outbound','cart'].some(
+        part => JSON.stringify(prev[part]) !== JSON.stringify(a[part])
+      )) {
+        const m = world.dayMetrics.byUnit[id];
+        observations.set(id, {quarter:world.quarter,time:world.timeSec,
+          trips:m?.trips || 0,failed:m?.unconnected || 0});
+      }
+    }
+    lastChange = fixed.length ? {id:(fixed.find(a=>a.u.id===trackedId) || fixed[0]).u.id, count:fixed.length,
+      floor:new Set(fixed.map(a=>a.u.floor)).size===1 ? fixed[0].u.floor+'F ' : ''} : null;
+    if (!next.has(trackedId)) trackedId = origin = null;
+    for (const id of observations.keys()) if (!next.has(id)) observations.delete(id);
+    uiState.access = next;
+    layoutKey = key;
+  }
+  uiState.entry = world.lobbies[1]?.[0] ?? 0;
+  uiState.tracked = uiState.access.get(trackedId);
+  renderer.anchor = uiState.tracked;
+  const issues = [...uiState.access.values()].filter(a=>a.gaps.length);
+  const floors = new Set(issues.map(a=>a.u.floor));
+  const warning = el('access-warning');
+  warning.hidden = !issues.length;
+  warning.textContent = '⚠ '+(floors.size===1 ? issues[0].u.floor+'F' : floors.size+'フロア')+' 未接続 '+issues.length+'室 ›';
+  const result = el('access-result');
+  const resume = el('access-resume');
+  resume.hidden = !trackedId || lastChange?.id === trackedId ||
+    (uiState.selected?.id === trackedId && !overlay);
+  resume.textContent = (uiState.tracked?.u.floor || '')+'F 診断へ';
+  result.hidden = !lastChange;
+  if (lastChange) result.textContent = '✓ '+lastChange.floor+lastChange.count+'室 開通 ›';
+  el('access-back').hidden = !origin;
+  el('restore-note').hidden = !comparison;
+  strip.hidden = !issues.length && result.hidden && !comparison && !origin;
+}
+
+function centerTarget(x=uiState.tracked?.x,floor=uiState.tracked?.u.floor) {
+  renderer.resize();
+  if (x==null) return;
+  const bounds=sheet.getBoundingClientRect();
+  const right=app.classList.contains('right');
+  const width=right && bounds.width ? bounds.left : renderer.viewW;
+  const height=!right && bounds.height ? bounds.top : renderer.viewH;
+  renderer.scrollX += renderer.cellToX(x+.5)-(width+renderer.rulerW)/2;
+  renderer.scrollY += (height+64)/2-renderer.floorToTopY(floor)-renderer.floorH/2;
+  renderer.clampScroll();
+}
+
+function inspectRoom(id,jump=true) {
+  origin ??= { zoom:renderer.zoom, x:renderer.scrollX, y:renderer.scrollY };
+  if (id !== lastChange?.id) lastChange = null;
+  trackedId = id;
+  openPanel(null,{kind:'unit',id});
+  selectedFloor=uiState.tracked.u.floor;
+  if (jump) centerTarget();
+  content.scrollTop = 0;
+}
+
+function openDialog(title, description, choices) {
+  dialog.querySelector('h3').textContent = title;
+  dialog.querySelector('p').textContent = description;
+  const list = el('access-options');
+  list.replaceChildren();
+  for (const [label,action] of choices) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = () => { dialog.close(); action(); };
+    list.append(b);
+  }
+  dialog.showModal();
+}
+
+el('access-warning').onclick = () => {
+  const issues = [...uiState.access.values()].filter(a=>a.gaps.length);
+  if (new Set(issues.map(a=>a.u.floor)).size===1) return inspectRoom(issues[0].u.id);
+  openDialog('未接続の部屋','調べる場所を選択',issues.sort((a,b)=>a.u.floor-b.u.floor).map(a=>
+    [a.u.floor+'F '+USE_DEFS[a.u.use].label+'・左から '+(a.u.x+1)+'　'+a.gaps[0],()=>inspectRoom(a.u.id)]));
+};
+el('access-resume').onclick = () => inspectRoom(trackedId);
+el('access-result').onclick = () => inspectRoom(lastChange.id);
+el('access-back').onclick = () => {
+  const saved = origin;
+  lastChange = null;
+  origin = trackedId = null;
+  pinned=false; uiState.selected=null; openPanel(null);
+  renderer.setZoom(saved.zoom);
+  renderer.resize();
+  updateHud();
+  renderer.scrollX = saved.x;
+  renderer.scrollY = saved.y;
+  renderer.clampScroll();
+};
+el('fold-sheet').onclick = () => {
+  const folded = sheet.classList.toggle('folded');
+  if (!folded) renderSheet();
+  el('fold-sheet').textContent = folded ? '開く' : '畳む';
+};
+function reportLine(m, change, q) {
+  const {base,trips,failed} = sinceChange(m,change,q);
+  return (base ? formatClock(base.time)+' 変更後　' : '')+
+    (trips || failed ? '移動 '+trips+'件・未接続 '+failed+'件' : '移動実績なし');
+}
+
+function routeCard(a) {
+  if (!a) return '';
+  const {u,inbound,outbound,cart,gaps} = a;
+  const m = world.dayMetrics.byUnit[u.id];
+  const change = observations.get(u.id);
+  const prev = world.lastReport.get(u.id);
+  const currentPath = sinceChange(m,change,world.quarter).path;
+  const priorPath = prev && sinceChange(prev.metrics,change,prev.quarter).path;
+  const routes = [['行き',inbound],['帰り',outbound]];
+  if (a.needsCart) routes.push(['台車',cart]);
+  const evs = world.shafts.map((s,i)=>s.serviceOnly && !a.needsCart ? '' :
+    '<button data-ev="'+i+'">'+(s.serviceOnly?'業務EV ':'EV ')+(i+1)+'　'+s.stops.join('・')+'F　'+
+    (s.stops.includes(u.floor)?'停車':Math.max(...s.stops)<u.floor?'範囲外':'通過')+' ›</button>').join('');
+  return '<section class="route-card '+(gaps.length?'broken':'')+'"><strong>'+
+    (gaps.length?gaps.join(' ／ '):'✓ 1Fと往復可能')+'</strong>'+
+    '<div>本日　'+reportLine(m,change,world.quarter)+'</div>'+
+    routes.map(([label,r])=>'<div>'+label+'候補　'+(r?describeSteps(r.steps):'なし')+'</div>').join('')+
+    (currentPath?.length?'<div>直近の通過区間（'+formatClock(m.lastStart)+'出発）　'+describeSteps(currentPath)+'</div>':'')+
+    '<div class="access-actions">'+evs+'<button data-links>移動　階段・エスカレーター ›</button></div>'+
+    (prev?'<div>第'+prev.quarter+'期　'+reportLine(prev.metrics,change,prev.quarter)+
+      '<br>'+ (prev.occupied?'入居':'空室')+'・ストレス '+prev.stress+
+      (priorPath?.length?'<br>通過実績　'+describeSteps(priorPath):'')+'</div>':'')+'</section>';
+}
+
+content.addEventListener('click', e=>{
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.hasAttribute('data-links')) {
+    uiState.buildCat = 'transit';
+    uiState.buildTool = 'stairs';
+    openPanel('tray');
+  } else if (b.hasAttribute('data-ev')) {
+    openPanel(null,{kind:'shaft',id:world.shafts[Number(b.dataset.ev)].id});
+    content.scrollTop = 0;
+  }
+});
+
+function compareStops(name) {
+  const stops = name ? world.presetStops(name) : comparison?.original;
+  if (!stops) return;
+  const original = comparison?.original || world.shafts.filter(s=>!s.serviceOnly).slice(0,2).map(s=>s.stops.slice());
+  const {key,lines,lost} = presetImpact(world,stops);
+  const note = lines.join('\n')+'\n\n新たに経路を失う部屋　'+lost.length+'室\n'+
+    lost.map(a=>a.u.floor+'F '+USE_DEFS[a.u.use].label+' '+a.gaps.join('・')).join('\n')+
+    '\n設備や構造の変更・読込で復元終了。時刻と収支は戻りません。';
+  openDialog(name?'停車設定 '+name:'比較前の停車階へ戻す',note,[[name?'適用する':'復元する',()=>{
+    if (signature(world)!==key) {
+      renderAllPanels();
+      showBanner('構造が変わりました。再度確認してください','warn');
+      return;
+    }
+    const result = world.replaceStops(stops,name);
+    if (!result.ok) return showBanner(result.error,'warn');
+    comparison = name ? {original,key:signature(world)} : null;
+    renderAllPanels();
+  }]]);
+}
+el('restore-note').onclick = ()=>compareStops(null);
+
 
 // --- Helpers ---
 
@@ -180,10 +365,8 @@ function showBanner(msg, type = 'info') {
 function updateHud() {
   el('hud-day').textContent = `第${world.quarter}期`;
   el('hud-clock').textContent = formatClock(world.timeSec);
-  el('hud-stars').textContent = '★'.repeat(world.starRank) + '☆'.repeat(Math.max(0, 4 - world.starRank));
-  el('hud-pop').textContent = `${world.getOccupiedPax()} / ${world.getDemandCapPax()}`;
+  el('rate').textContent = uiState.speed ? '▶ '+uiState.speed+'×' : 'Ⅱ 停止';
   el('hud-cash').textContent = formatMoney(world.ownerCash);
-  el('hud-value').textContent = formatMoney(world.lastValuation.realEstateValue);
   el('btn-zoom-reset').textContent = `${Math.round(renderer.zoom * 100)}%`;
 }
 
@@ -191,52 +374,14 @@ function getStarterNudge() {
   if (world.units.length > 0) return '';
   const hasF2 = world.floors[2] && world.floors[2].size > 0;
   const hasTransit = world.links.length > 0 || world.shafts.length > 0;
-  if (!hasF2) return 'はじめの一歩: <strong>①「たてる」→「フロア」で 2F の床を横ドラッグ</strong> → ② 階段かEV → ③ オフィス';
-  if (!hasTransit) return 'はじめの一歩: ① 2F床OK → <strong>②「縦移動」で 1F〜2F に階段かEVを置く</strong> → ③ オフィス';
-  return 'はじめの一歩: ① 2F床OK → ② 縦移動OK → <strong>③「部屋」で 2F にオフィスを建てる</strong>';
-}
-
-function updateActionGuide() {
-  const guide = el('action-guide');
-  let tagCls = '';
-  let tagLabel = 'みる';
-  let text = '部屋やEVをクリックして確認・設定 ／ ドラッグで上下左右にスクロール';
-
-  if (uiState.mode === 'inspect' && uiState.selected?.kind === 'shaft') {
-    text = '選択中のEV: 横の ●/○ クリックで停車階を切替 ／ 上端の ▲ ドラッグで高さを伸縮';
-  } else if (uiState.mode === 'build') {
-    tagCls = 'build';
-    tagLabel = 'たてる';
-    const def = getToolDef(uiState.buildTool);
-    if (uiState.buildTool === 'floor' || uiState.buildTool === 'lobby') {
-      text = `${def.label}: ビル上で横ドラッグ（またはクリック）して床を伸ばす ／ Escで解除`;
-    } else if (USE_DEFS[uiState.buildTool]) {
-      const uDef = USE_DEFS[uiState.buildTool];
-      const suffix = uDef.supportsSize ? `（${uiState.size}・${GRADE_PARAMS[uiState.grade].label}）` : '';
-      text = `${def.label}${suffix}: 下に床がある位置をクリックして建設 ／ ドラッグで画面移動`;
-    } else {
-      text = `${def.label}: 設置したい位置をクリック ／ ドラッグで画面移動`;
-    }
-  } else if (uiState.mode === 'demolish') {
-    tagCls = 'demolish';
-    tagLabel = 'こわす';
-    text = '撤去したい部屋・EV・階段・最上の空き床をクリック（ロビーと下支え床は撤去不可）';
-  }
-
-  const nudge = getStarterNudge();
-  guide.innerHTML = `
-    <div class="guide-main">
-      <span class="guide-tag ${tagCls}">${tagLabel}</span>
-      <span>${text}</span>
-    </div>
-    ${nudge ? `<div class="guide-steps">${nudge}</div>` : ''}
-  `;
+  if (!hasF2) return 'はじめの一歩: <strong>①「＋」→「フロア」で 2F の床を横ドラッグ</strong> → ② 階段かEV → ③ オフィス';
+  if (!hasTransit) return 'はじめの一歩: ① 2F床OK → <strong>②「移動」で 1F〜2F に階段かEVを置く</strong> → ③ オフィス';
+  return 'はじめの一歩: ① 2F床OK → ② 移動OK → <strong>③「部屋」で 2F にオフィスを建てる</strong>';
 }
 
 function renderBuildTray() {
-  const tray = el('build-tray');
-  tray.classList.toggle('hidden', uiState.mode !== 'build');
-  if (uiState.mode !== 'build') return;
+  if (overlay!=='tray' && overlay!=='place') return;
+  el('action-guide').innerHTML = getStarterNudge();
 
   document.querySelectorAll('.tray-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.cat === uiState.buildCat);
@@ -263,8 +408,7 @@ function renderBuildTray() {
   el('tray-items').querySelectorAll('[data-build-tool]').forEach((btn) => {
     btn.addEventListener('click', () => {
       uiState.buildTool = btn.dataset.buildTool;
-      renderBuildTray();
-      updateActionGuide();
+      openPanel('place');
     });
   });
 
@@ -294,47 +438,136 @@ function renderBuildTray() {
   }
 }
 
-function updateModeButtons() {
-  document.querySelectorAll('.mode-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.mode === uiState.mode);
-  });
-  const canvas = el('tower-canvas');
+const canvas = el('tower-canvas');
+const app = el('app');
+let pinned = false;
+let overlay = null;
+let selectedFloor = 1;
+
+function syncPanels() {
+  const state = panelState(innerWidth,innerHeight,pinned,overlay,uiState.selected);
+  pinned = state.pinned;
+  app.classList.toggle('right',state.right);
+  el('pin').hidden = !state.canPin || state.visible !== 'inspect';
+  el('pin').setAttribute('aria-pressed', String(pinned));
+  uiState.sheetMode = ['finance','inspect'].includes(state.visible) ? state.visible : null;
+  uiState.mode = overlay === 'place' ? 'build' : overlay === 'remove' ? 'demolish' : 'inspect';
+  app.classList.toggle('busy', !!overlay && !uiState.sheetMode);
+  app.classList.toggle('detail', !!uiState.sheetMode);
+  app.classList.toggle('pinned', !!uiState.sheetMode && pinned);
+  for (const [id,name] of [['time-panel','time'],['menu-popover','menu'],['build-tray','tray']]) {
+    el(id).classList.toggle('hidden', overlay !== name);
+  }
+  for (const [id,name] of [['clock','time'],['btn-toggle-finance','finance'],['btn-toggle-menu','menu']]) {
+    el(id).setAttribute('aria-expanded',String(overlay === name));
+  }
+  el('plus').hidden = !!overlay || (!!uiState.sheetMode && !pinned);
+  sheet.classList.toggle('hidden', !uiState.sheetMode);
+  el('placement').classList.toggle('hidden',uiState.mode === 'inspect');
   canvas.className = uiState.mode === 'inspect' ? 'cursor-grab' : 'cursor-crosshair';
-  el('btn-toggle-finance').classList.toggle('active', uiState.sheetMode === 'finance');
-  el('btn-toggle-finance').setAttribute('aria-expanded', String(uiState.sheetMode === 'finance'));
-  el('btn-toggle-menu').classList.toggle('active', uiState.menuOpen);
-  el('btn-toggle-menu').setAttribute('aria-expanded', String(uiState.menuOpen));
-  el('menu-popover').classList.toggle('hidden', !uiState.menuOpen);
 }
 
-// --- Contextual Side Sheet (Inspect / Finance) ---
-
+function openPanel(name, selection = null) {
+  abortDrag();
+  // An overlay may outlive the wide layout that pinned the underlying selection.
+  if (selection || (!pinned && !overlay)) uiState.selected = selection;
+  if (name==='finance') uiState.financeTab='summary';
+  overlay = name;
+  el('status-banner').classList.add('hidden');
+  uiState.pending = uiState.hover = null;
+  sheet.classList.remove('folded');
+  el('fold-sheet').textContent = '畳む';
+  el('tool-info').open = true;
+  el('placement').classList.remove('expanded');
+  renderAllPanels();
+  content.scrollTop = 0;
+  el('placement').scrollTop = 0;
+}
 function closeSheet() {
-  uiState.sheetMode = null;
-  uiState.selected = null;
-  el('side-sheet').classList.add('hidden');
-  updateModeButtons();
-  updateActionGuide();
+  if (!overlay) pinned = false;
+  openPanel(null);
 }
+function toggle(name) {
+  if (overlay === name) closeSheet();
+  else openPanel(name);
+}
+el('pin').onclick = () => { pinned = !pinned; syncPanels(); };
+el('clock').onclick = () => toggle('time');
+el('btn-toggle-menu').onclick = () => toggle('menu');
+el('btn-toggle-finance').onclick = () => toggle('finance');
+el('plus').onclick = el('reselect').onclick = () => openPanel('tray');
+el('remove').onclick = () => openPanel('remove');
+el('cancel').onclick = el('btn-close-sheet').onclick = el('btn-close-tray').onclick = closeSheet;
+el('more').onclick = () => el('placement').classList.toggle('expanded');
+
+function renderPlacement() {
+  if (uiState.mode === 'inspect') return;
+  const removing = overlay === 'remove';
+  const q = uiState.pending;
+  el('tool-name').textContent = removing ? '撤去中' : getToolDef(uiState.buildTool).label;
+  el('more').hidden = removing;
+  el('more').textContent = USE_DEFS[uiState.buildTool]?.supportsSize ? uiState.size+'・'+GRADE_PARAMS[uiState.grade].label+' ▾' : '費用 ▾';
+  el('confirm-build').hidden = removing;
+  el('confirm-build').disabled = !q || !!q.error;
+  el('estimate').classList.toggle('warn', !!(q?.error || q?.gaps?.length));
+  el('estimate').textContent = removing ? '対象を選択' : !q ? '位置を指定' :
+    q.error || [q.request.floor+'F', formatMoney(q.cost), ...q.gaps].join(' ');
+}
+
+function estimate(position) {
+  const {buildTool:tool,size,grade} = uiState;
+  const {floor,cell,end} = position;
+  uiState.pending = quote(world,{tool,size,grade,floor,cell,end});
+  uiState.hover = {floor,cell};
+  renderPlacement();
+}
+
+el('confirm-build').onclick = () => {
+  const pending = uiState.pending;
+  if (!pending || pending.error || overlay !== 'place') return;
+  uiState.pending = null;
+  const result = commitQuote(world,pending);
+  if (!result.ok) {
+    uiState.pending = result.current;
+    showBanner(result.error,'warn');
+  } else {
+    uiState.hover = null;
+    showBanner(getToolDef(uiState.buildTool).label+'を建設しました（'+formatMoney(result.cost)+'）');
+  }
+  renderAllPanels();
+};
 
 function renderSheet() {
-  const sheet = el('side-sheet');
-  if (!uiState.sheetMode) {
-    sheet.classList.add('hidden');
-    return;
-  }
-  sheet.classList.remove('hidden');
-
-  if (uiState.sheetMode === 'finance') {
-    renderFinanceSheet();
-    return;
-  }
-  renderInspectSheet();
+  if (uiState.sheetMode === 'finance') renderFinanceSheet();
+  if (uiState.sheetMode === 'inspect') renderInspectSheet();
 }
 
-function renderInspectSheet() {
+// Keep focused controls and the scroll container mounted while time advances.
+function patchLive(node, next) {
+  if (!node.isEqualNode(next)) {
+    if (node.nodeType===Node.TEXT_NODE) {
+      node.data=next.data;
+      return;
+    }
+    if (node.matches('input')) return;
+    for (const name of node.getAttributeNames()) {
+      if (!next.hasAttribute(name)) node.removeAttribute(name);
+    }
+    for (const attr of next.attributes) if (node.getAttribute(attr.name)!==attr.value) node.setAttribute(attr.name,attr.value);
+    const children=[...next.childNodes];
+    children.forEach((child,i)=>{
+      const current=node.childNodes[i];
+      if (!current) node.append(child);
+      else if (current.nodeName!==child.nodeName || current.id!==child.id) current.replaceWith(child);
+      else patchLive(current,child);
+    });
+    while (node.childNodes.length>children.length) node.lastChild.remove();
+  }
+}
+
+function renderInspectSheet(body=content) {
   const title = el('sheet-title');
-  const body = el('sheet-body');
+
   if (!uiState.selected) {
     closeSheet();
     return;
@@ -355,7 +588,7 @@ function renderInspectSheet() {
     const warnHtml = u.crimeDamagedQ > 0
       ? `<div class="danger-band">⚠ 盗難被害中（警備室が足りると次期復旧）</div>`
       : u.warningQ > 0
-      ? `<div class="warn-band">⚠ 退去・撤退予告中（${u.lastReason}）</div>`
+      ? `<div class="warn-band">⚠ 第${world.quarter-1}期 退去・撤退予告（${u.lastReason}）</div>`
       : '';
 
     const priceBlock = u.use === 'security' ? '' : `
@@ -371,14 +604,15 @@ function renderInspectSheet() {
       </div>`;
 
     body.innerHTML = `
+      ${routeCard(uiState.access.get(u.id))}
       <div class="card-block">
         <div class="card-head">
-          <span>${u.occupied ? '稼働中' : '空室'}</span>
+          <span>${u.occupied ? '入居中' : '空室'}</span>
           <button class="mini-btn danger" id="btn-del-sel">撤去</button>
         </div>
         ${warnHtml}
-        <div class="kv-row"><span class="kv-label">状況</span><span class="kv-val">${u.lastReason}</span></div>
-        <div class="kv-row"><span class="kv-label">ストレス</span><span class="kv-val">${u.lastStress.toFixed(1)} / 100</span></div>
+        <div class="kv-row"><span class="kv-label">${world.lastReport.has(u.id)? "前期決算":"記録"}</span><span class="kv-val">${u.lastReason === '稼働中' ? '初回決算前' : u.lastReason}</span></div>
+        <div class="kv-row"><span class="kv-label">決算ストレス</span><span class="kv-val">${u.lastReason === "稼働中" ? "未集計" : u.lastStress.toFixed(1)}</span></div>
         <div class="meter-track"><div class="meter-fill ${stressCls}" style="width:${Math.min(100, u.lastStress)}%"></div></div>
         ${u.use === 'shop' ? `<div class="kv-row"><span class="kv-label">本日の実入店 / 立寄り</span><span class="kv-val">${m ? m.shopEntries : 0} / ${m ? m.dropInEntries : 0}</span></div>` : ''}
         ${m ? `<div class="kv-row"><span class="kv-label">移動回数 / 未接続 / 昼断念</span><span class="kv-val">${m.trips} / ${m.unconnected} / ${m.abandonedPre}</span></div>` : ''}
@@ -386,7 +620,8 @@ function renderInspectSheet() {
       ${priceBlock}
     `;
 
-    el('btn-del-sel')?.addEventListener('click', () => {
+    body.querySelector('#btn-del-sel')?.addEventListener('click', () => {
+      if (!confirm(title.textContent+' ・ 左から'+(u.x+1)+' を撤去しますか？')) return;
       const res = world.removeEntity('unit', u.id);
       if (!res.ok) showBanner(res.error, 'error');
       else {
@@ -395,7 +630,7 @@ function renderInspectSheet() {
         renderAllPanels();
       }
     });
-    el('btn-ask-apply')?.addEventListener('click', () => {
+    body.querySelector('#btn-ask-apply')?.addEventListener('click', () => {
       const val = Number(el('inp-ask').value);
       const res = world.setUnitAskPrice(u.id, val);
       if (!res.ok) showBanner(res.error, 'error');
@@ -404,7 +639,7 @@ function renderInspectSheet() {
         renderAllPanels();
       }
     });
-    el('btn-ask-fair')?.addEventListener('click', () => {
+    body.querySelector('#btn-ask-fair')?.addEventListener('click', () => {
       const fair = defaultBasePrice(u.use, u.size, u.grade);
       world.setUnitAskPrice(u.id, fair);
       showBanner(`基準価格を標準値 ${formatMoney(fair)} に戻しました`);
@@ -425,12 +660,16 @@ function renderInspectSheet() {
       ...sh.stops,
     ])).sort((a, b) => b - a);
 
+    const floor = uiState.tracked?.u.floor;
+    const quick = floor && candidateFloors.includes(floor) ?
+      `<button class="quick-stop" data-stop-fl="${floor}">${floor}F　${sh.stops.includes(floor)?'停車中 ・ 停車を解除':'停車を追加'}</button>` : '';
     const stopBtns = candidateFloors.map((fl) => {
       const on = sh.stops.includes(fl);
       return `<button class="stop-toggle ${on ? 'on' : ''}" data-stop-fl="${fl}">${fl}F</button>`;
     }).join('');
 
     body.innerHTML = `
+      ${quick}
       <div class="card-block">
         <div class="card-head">
           <span>稼働状況</span>
@@ -446,7 +685,8 @@ function renderInspectSheet() {
       </div>
     `;
 
-    el('btn-del-sel')?.addEventListener('click', () => {
+    body.querySelector('#btn-del-sel')?.addEventListener('click', () => {
+      if (!confirm(title.textContent+' ・ '+sh.stops.join('・')+'F 左から'+(sh.x+1)+' を撤去しますか？')) return;
       const res = world.removeEntity('shaft', sh.id);
       if (!res.ok) showBanner(res.error, 'error');
       else {
@@ -460,7 +700,9 @@ function renderInspectSheet() {
         const fl = Number(btn.dataset.stopFl);
         const res = world.toggleShaftStop(sh.id, fl);
         if (!res.ok) showBanner(res.error, 'warn');
+        const selector=(btn.classList.contains('quick-stop')?'.quick-stop':'.stop-toggle')+'[data-stop-fl="'+fl+'"]';
         renderAllPanels();
+        content.querySelector(selector)?.focus({preventScroll:true});
       });
     });
     return;
@@ -474,17 +716,23 @@ function renderInspectSheet() {
     }
     const label = lk.kind === 'stairs' ? '階段（双方向）' : lk.toFloor > lk.fromFloor ? '上りエスカレーター' : '下りエスカレーター';
     title.textContent = label;
+    const {people,carts}=linkUsage(world.agents,lk.id);
+    const stairs=lk.kind==='stairs';
     body.innerHTML = `
       <div class="card-block">
         <div class="card-head">
-          <span>${lk.fromFloor}F → ${lk.toFloor}F</span>
+          <span>${lk.fromFloor}F ${stairs?"↔":"→"} ${lk.toFloor}F</span>
           <button class="mini-btn danger" id="btn-del-sel">撤去</button>
         </div>
+        <p>利用中（待ち含む） ${people}人・台車${carts}台</p>
+        <p>${stairs?'上り'+STAIR_UP_SEC+'秒・下り'+STAIR_DOWN_SEC+'秒':ESC_TRAVEL_SEC+'秒'} ／ 進入間隔 ${stairs?STAIR_INTERVAL_SEC:ESC_INTERVAL_SEC}秒</p>
         <div class="kv-row"><span class="kv-label">維持費 / 期</span><span class="kv-val">${formatMoney(lk.kind === 'stairs' ? 0 : EQUIP_COSTS.escUp.maint)}</span></div>
       </div>
     `;
-    el('btn-del-sel')?.addEventListener('click', () => {
-      world.removeEntity('link', lk.id);
+    body.querySelector('#btn-del-sel')?.addEventListener('click', () => {
+      if (!confirm(title.textContent+' ・ '+lk.fromFloor+'→'+lk.toFloor+'F 左から'+(lk.x+1)+' を撤去しますか？')) return;
+      const result=world.removeEntity('link', lk.id);
+      if (!result.ok) return showBanner(result.error,'error');
       closeSheet();
       showBanner('移動設備を撤去しました');
       renderAllPanels();
@@ -492,9 +740,9 @@ function renderInspectSheet() {
   }
 }
 
-function renderFinanceSheet() {
+function renderFinanceSheet(body=content) {
   el('sheet-title').textContent = '経営・診断';
-  const body = el('sheet-body');
+
   const v = world.lastValuation;
   const dm = world.dayMetrics;
   const secOver = world.starRank >= 2 && v.securityLoad > v.securityCap;
@@ -511,10 +759,10 @@ function renderFinanceSheet() {
     <div class="card-block">
       <div class="card-head"><span>21F 停車階比較プリセット</span></div>
       <div class="tip-note">標準EV 2基の停車構成を一括で切り替えて不動産価値の違いを比較できます。</div>
-      <div class="seg-group full-width">
+      <div class="preset-list">
         <button class="seg-btn" data-evpreset="A">A 中層乗換</button>
         <button class="seg-btn" data-evpreset="B">B 直通分離</button>
-        <button class="seg-btn" data-evpreset="C">C 全階停車</button>
+        <button class="seg-btn" data-evpreset="C">C 両基とも1・9・21F</button>
       </div>
     </div>
   ` : '';
@@ -534,6 +782,7 @@ function renderFinanceSheet() {
   `).join('');
 
   body.innerHTML = `
+    <strong>第${world.quarter}期　${'★'.repeat(world.starRank)}　入居 ${world.getOccupiedPax()} / ${world.getDemandCapPax()}</strong>
     <div class="seg-group full-width" style="grid-template-columns:1fr 1fr">
       <button class="seg-btn ${uiState.financeTab === 'summary' ? 'active' : ''}" data-ftab="summary">収支・治安</button>
       <button class="seg-btn ${uiState.financeTab === 'log' ? 'active' : ''}" data-ftab="log">移動・履歴</button>
@@ -580,141 +829,71 @@ function renderFinanceSheet() {
   });
   body.querySelectorAll('[data-evpreset]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const res = world.applyStopPreset(btn.dataset.evpreset);
-      if (!res.ok) showBanner(res.error, 'warn');
-      else showBanner(`停車階プリセット ${btn.dataset.evpreset} を適用しました`);
-      renderAllPanels();
+      compareStops(btn.dataset.evpreset);
     });
   });
 }
 
 function renderAllPanels() {
+  updateAccess();
   updateHud();
-  updateModeButtons();
-  updateActionGuide();
+  syncPanels();
+  renderPlacement();
   renderBuildTray();
   renderSheet();
+  renderer.resize();
 }
 
 // --- Hit Testing & Canvas Actions ---
 
-function hitTest(floor, cell, includeStructure = false) {
-  const sh = world.shafts.find((s) => s.x === cell && floor >= Math.min(...s.stops, 1) && floor <= Math.max(...s.stops, 2));
-  if (sh) return { kind: 'shaft', id: sh.id, label: `${sh.serviceOnly ? '業務EV' : '標準EV'} #${sh.id}` };
-  const lk = world.links.find((l) => cell >= l.x && cell < l.x + 2 && (floor === l.fromFloor || floor === l.toFloor));
-  if (lk) return { kind: 'link', id: lk.id, label: lk.kind === 'stairs' ? '階段' : 'エスカレーター' };
-  const u = world.units.find((x) => x.floor === floor && cell >= x.x && cell < x.x + unitWidthCells(x.use, x.size));
-  if (u) return { kind: 'unit', id: u.id, label: `${u.floor}F ${USE_DEFS[u.use].label}` };
-  if (includeStructure) {
-    if ((world.lobbies[floor] || []).includes(cell)) {
-      return { kind: 'lobby', id: `${floor}:${cell}`, label: 'ロビー（撤去不可）' };
-    }
-    if (world.floors[floor]?.has(cell)) {
-      const supportsUp = floor < MAX_FLOOR && world.floors[floor + 1]?.has(cell);
-      return {
-        kind: 'slab',
-        id: `${floor}:${cell}`,
-        label: supportsUp ? `${floor}F 床（上階支持中・撤去不可）` : `${floor}F 空き床を撤去`,
-      };
-    }
+function hits(floor,cell,sx,touch) {
+  const direct = [], near = [];
+  function add(kind, obj, width, label) {
+    const item = {kind,id:obj.id,label:label+' ・ 左から'+(obj.x+1)};
+    if (cell >= obj.x && cell < obj.x+width) direct.push(item);
+    else if (touch && kind !== 'unit' && Math.abs(renderer.cellToX(obj.x+width/2)-sx)<=16) near.push(item);
   }
-  return null;
+  for (const s of world.shafts) if (floor <= Math.max(...s.stops,2))
+    add('shaft',s,1,(s.serviceOnly?'業務EV':'標準EV')+' #'+s.id);
+  for (const l of world.links) if ([l.fromFloor,l.toFloor].includes(floor))
+    add('link',l,2,(l.kind==='stairs'?'階段':'エスカレーター')+' '+l.fromFloor+'→'+l.toFloor+'F');
+  for (const u of world.units) if (u.floor===floor) add('unit',u,unitWidthCells(u.use,u.size),USE_DEFS[u.use].label);
+  if (!direct.length && overlay==='remove' && world.floors[floor]?.has(cell)) {
+    const lobby = world.lobbies[floor]?.includes(cell);
+    direct.push({kind:lobby?'lobby':'slab',id:floor+':'+cell,label:(lobby?'ロビー':'床')+' ・ 左から'+(cell+1)});
+  }
+  return direct.length ? direct : near;
 }
 
-function setMode(nextMode) {
-  uiState.mode = nextMode;
-  uiState.rangeDrag = null;
-  uiState.shaftDrag = null;
-  if (nextMode !== 'inspect' && uiState.sheetMode === 'inspect') {
-    uiState.sheetMode = null;
-    uiState.selected = null;
-  }
-  uiState.menuOpen = false;
-  renderAllPanels();
+function selectHit(item,floor) {
+  selectedFloor = floor;
+  if (overlay==='remove') {
+    if (!confirm(floor+'F '+item.label+' を撤去しますか？')) return;
+    const result = world.removeEntity(item.kind,item.id);
+    if (!result.ok) return showBanner(result.error,'error');
+    if (uiState.selected?.id===item.id) { pinned=false; uiState.selected=null; }
+    closeSheet();
+    showBanner('撤去しました');
+  } else if (item.kind==='unit' && uiState.access.has(item.id)) inspectRoom(item.id,false);
+  else openPanel(null,item);
 }
 
-function handleCanvasClick(floor, cell, sx, sy) {
-  if (uiState.menuOpen) {
-    uiState.menuOpen = false;
-    updateModeButtons();
-  }
-
-  if (uiState.mode === 'inspect') {
-    // Check direct click on selected EV's stop dots first
-    if (uiState.selected?.kind === 'shaft') {
-      const selSh = world.shafts.find((s) => s.id === uiState.selected.id);
-      if (selSh) {
-        const stopFl = renderer.hitTestShaftStopDot(world, selSh, sx, sy);
-        if (stopFl !== null) {
-          const res = world.toggleShaftStop(selSh.id, stopFl);
-          if (!res.ok) showBanner(res.error, 'warn');
-          else showBanner(`${selSh.id} の ${stopFl}F 停車を切り替えました`);
-          renderAllPanels();
-          return;
-        }
-      }
-    }
-
-    if (floor < 1 || floor > MAX_FLOOR || cell < 0 || cell >= GRID_WIDTH_CELLS) {
-      closeSheet();
+function tapCanvas({floor,cell,sx,sy},touch) {
+  if (overlay && overlay!=='remove') return closeSheet();
+  if (!overlay && uiState.selected?.kind==='shaft') {
+    const sh = world.shafts.find(s=>s.id===uiState.selected.id);
+    const stop = renderer.hitTestShaftStopDot(world,sh,sx,sy,hits(floor,cell,sx,false).length>0);
+    if (stop!==null) {
+      const res=world.toggleShaftStop(sh.id,stop);
+      showBanner(res.ok ? stop+'Fの停車を切り替えました' : res.error, res.ok?'info':'warn');
+      renderAllPanels();
       return;
     }
-    const hit = hitTest(floor, cell, false);
-    if (hit) {
-      uiState.selected = { kind: hit.kind, id: hit.id };
-      uiState.sheetMode = 'inspect';
-      renderAllPanels();
-    } else if (uiState.sheetMode === 'inspect') {
-      closeSheet();
-    }
-    return;
   }
-
-  if (floor < 1 || floor > MAX_FLOOR || cell < 0 || cell >= GRID_WIDTH_CELLS) return;
-
-  if (uiState.mode === 'demolish') {
-    const hit = hitTest(floor, cell, true);
-    if (!hit) {
-      showBanner('撤去できる対象がありません', 'warn');
-      return;
-    }
-    const res = world.removeEntity(hit.kind, hit.id);
-    if (!res.ok) showBanner(res.error, 'error');
-    else {
-      if (uiState.selected?.id === hit.id) closeSheet();
-      showBanner(hit.kind === 'slab' ? '空き床を撤去しました' : `${hit.label}を撤去しました`);
-      renderAllPanels();
-    }
-    return;
-  }
-
-  // Build mode single click
-  const tool = uiState.buildTool;
-  let res;
-  if (tool === 'floor') {
-    res = world.placeFloor(floor, cell, 6);
-  } else if (tool === 'lobby') {
-    res = world.placeLobby(floor, cell, 6);
-  } else if (USE_DEFS[tool]) {
-    res = world.placeUnit(tool, uiState.size, uiState.grade, floor, cell);
-  } else if (tool === 'evPass') {
-    res = world.placeShaft(cell, false);
-  } else if (tool === 'evSvc') {
-    res = world.placeShaft(cell, true);
-  } else if (tool === 'stairs') {
-    res = world.placeLink('stairs', floor, cell, 1);
-  } else if (tool === 'escUp') {
-    res = world.placeLink('esc', floor, cell, 1);
-  } else if (tool === 'escDown') {
-    res = world.placeLink('esc', floor, cell, -1);
-  }
-
-  if (res && !res.ok) {
-    showBanner(res.error, 'error');
-  } else if (res && res.ok) {
-    showBanner(`${getToolDef(tool).label}を建設しました（${formatMoney(res.cost || 0)}）`);
-    renderAllPanels();
-  }
+  const items = floor>=1 && floor<=MAX_FLOOR && sx>=renderer.rulerW ? hits(floor,cell,sx,touch) : [];
+  if (items.length>1) openDialog(floor+'F','設備を選択',items.map(i=>[i.label,()=>selectHit(i,floor)]));
+  else if (items.length) selectHit(items[0],floor);
+  else if (!pinned || overlay) closeSheet();
 }
 
 // --- Event Wiring ---
@@ -722,12 +901,9 @@ function handleCanvasClick(floor, cell, sx, sy) {
 document.querySelectorAll('.speed-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     uiState.speed = Number(btn.dataset.speed);
+    closeSheet();
     document.querySelectorAll('.speed-btn').forEach((b) => b.classList.toggle('active', b === btn));
   });
-});
-
-document.querySelectorAll('.mode-btn').forEach((btn) => {
-  btn.addEventListener('click', () => setMode(btn.dataset.mode));
 });
 
 document.querySelectorAll('.tray-tab').forEach((btn) => {
@@ -736,27 +912,8 @@ document.querySelectorAll('.tray-tab').forEach((btn) => {
     const first = BUILD_CATALOG.find((item) => item.cat === uiState.buildCat);
     if (first) uiState.buildTool = first.id;
     renderBuildTray();
-    updateActionGuide();
+    if (uiState.pending) estimate(uiState.pending.request);
   });
-});
-
-el('btn-close-tray').addEventListener('click', () => setMode('inspect'));
-el('btn-close-sheet').addEventListener('click', () => closeSheet());
-
-el('btn-toggle-finance').addEventListener('click', () => {
-  uiState.menuOpen = false;
-  if (uiState.sheetMode === 'finance') {
-    closeSheet();
-  } else {
-    uiState.sheetMode = 'finance';
-    renderAllPanels();
-  }
-});
-
-el('btn-toggle-menu').addEventListener('click', (ev) => {
-  ev.stopPropagation();
-  uiState.menuOpen = !uiState.menuOpen;
-  updateModeButtons();
 });
 
 document.querySelectorAll('#size-group .seg-btn').forEach((btn) => {
@@ -764,7 +921,7 @@ document.querySelectorAll('#size-group .seg-btn').forEach((btn) => {
     uiState.size = btn.dataset.size;
     document.querySelectorAll('#size-group .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
     renderBuildTray();
-    updateActionGuide();
+    if (uiState.pending) estimate(uiState.pending.request);
   });
 });
 
@@ -773,7 +930,7 @@ document.querySelectorAll('#grade-group .seg-btn').forEach((btn) => {
     uiState.grade = btn.dataset.grade;
     document.querySelectorAll('#grade-group .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
     renderBuildTray();
-    updateActionGuide();
+    if (uiState.pending) estimate(uiState.pending.request);
   });
 });
 
@@ -794,9 +951,6 @@ el('btn-zoom-reset').addEventListener('click', () => {
 // Menu popover actions
 el('btn-preset-sample21').addEventListener('click', () => {
   world = createSample21Tower();
-  uiState.selected = null;
-  uiState.sheetMode = null;
-  uiState.menuOpen = false;
   renderer.scrollX = 0;
   renderer.scrollY = 0;
   showBanner('21F サンプルビルを読み込みました');
@@ -805,9 +959,6 @@ el('btn-preset-sample21').addEventListener('click', () => {
 
 el('btn-preset-starter').addEventListener('click', () => {
   world = createStarterTower();
-  uiState.selected = null;
-  uiState.sheetMode = null;
-  uiState.menuOpen = false;
   renderer.scrollX = 0;
   renderer.scrollY = 0;
   showBanner('1F から新規ビルを開始しました');
@@ -817,8 +968,7 @@ el('btn-preset-starter').addEventListener('click', () => {
 el('btn-save-local').addEventListener('click', () => {
   try {
     const bytes = saveToLocalStorage(world);
-    uiState.menuOpen = false;
-    updateModeButtons();
+    closeSheet();
     showBanner(`ブラウザに保存しました（第${world.quarter}期 / ${bytes} bytes）`);
   } catch (err) {
     showBanner(err.message, 'error');
@@ -829,9 +979,6 @@ el('btn-load-local').addEventListener('click', () => {
   try {
     const data = loadFromLocalStorage();
     world = TowerWorld.fromSaveData(data);
-    uiState.selected = null;
-    uiState.sheetMode = null;
-    uiState.menuOpen = false;
     showBanner(`ブラウザから読み込みました（第${world.quarter}期 ${formatClock(world.timeSec)}）`);
     renderAllPanels();
   } catch (err) {
@@ -848,8 +995,7 @@ el('btn-export-json').addEventListener('click', () => {
   a.download = `the-skyscraper-save-q${world.quarter}.json`;
   a.click();
   URL.revokeObjectURL(url);
-  uiState.menuOpen = false;
-  updateModeButtons();
+  closeSheet();
   showBanner(`セーブJSON（the-skyscraper-save-q${world.quarter}.json）を書き出しました`);
 });
 
@@ -865,9 +1011,6 @@ el('file-import').addEventListener('change', async (ev) => {
     const text = await file.text();
     const data = parseSaveJson(text);
     world = TowerWorld.fromSaveData(data);
-    uiState.selected = null;
-    uiState.sheetMode = null;
-    uiState.menuOpen = false;
     showBanner(`JSON「${file.name}」を読み込みました（第${world.quarter}期）`);
     renderAllPanels();
   } catch (err) {
@@ -875,170 +1018,135 @@ el('file-import').addEventListener('change', async (ev) => {
   }
 });
 
-// Close menu popover on outside click
-document.addEventListener('click', (ev) => {
-  if (!uiState.menuOpen) return;
-  if (!el('menu-popover').contains(ev.target) && !el('btn-toggle-menu').contains(ev.target)) {
-    uiState.menuOpen = false;
-    updateModeButtons();
-  }
-});
+const contacts = new Contacts();
+let drag, pinch, suppressClick = false;
 
-// --- Canvas Pointer & Wheel Interactions ---
+function abortDrag() {
+  drag = pinch = uiState.rangeDrag = uiState.shaftDrag = null;
+  uiState.hover = uiState.pending?.request ?? null;
+}
 
-const canvas = el('tower-canvas');
-
-canvas.addEventListener('pointerdown', (ev) => {
-  if (ev.button !== 0 && ev.pointerType === 'mouse') return;
-  canvas.setPointerCapture(ev.pointerId);
-  const pos = renderer.screenToGrid(ev.clientX, ev.clientY);
-
-  uiState.pointerDown = true;
-  uiState.movedDuringDrag = false;
-  uiState.dragStartX = ev.clientX;
-  uiState.dragStartY = ev.clientY;
-  uiState.dragStartScrollX = renderer.scrollX;
-  uiState.dragStartScrollY = renderer.scrollY;
-
-  // 1. Selected EV Top Handle drag?
-  if (uiState.mode === 'inspect' && uiState.selected?.kind === 'shaft') {
-    const selSh = world.shafts.find((s) => s.id === uiState.selected.id);
-    if (selSh && renderer.hitTestShaftHandle(selSh, pos.sx, pos.sy)) {
-      uiState.pointerMode = 'shaft';
-      uiState.shaftDrag = { shaftId: selSh.id, targetFloor: Math.max(...selSh.stops) };
-      canvas.className = 'cursor-ns';
-      return;
-    }
-  }
-
-  // 2. Floor / Lobby horizontal range drag in Build mode?
-  if (
-    uiState.mode === 'build' &&
-    (uiState.buildTool === 'floor' || uiState.buildTool === 'lobby') &&
-    pos.floor >= 1 &&
-    pos.floor <= MAX_FLOOR &&
-    pos.cell >= 0 &&
-    pos.cell < GRID_WIDTH_CELLS
-  ) {
-    uiState.pointerMode = 'range';
-    uiState.rangeDrag = {
-      tool: uiState.buildTool,
-      floor: pos.floor,
-      startCell: pos.cell,
-      curCell: pos.cell,
-    };
-    return;
-  }
-
-  // 3. Default: pan on drag, click action on release
-  uiState.pointerMode = 'pan';
-  if (uiState.mode === 'inspect') canvas.className = 'cursor-grabbing';
-});
-
-canvas.addEventListener('pointermove', (ev) => {
-  const pos = renderer.screenToGrid(ev.clientX, ev.clientY);
-  uiState.hover = pos;
-
-  if (uiState.mode === 'demolish') {
-    const hit = hitTest(pos.floor, pos.cell, true);
-    uiState.demolishPreview = hit ? hit.label : '';
-  } else {
-    uiState.demolishPreview = '';
-  }
-
-  if (!uiState.pointerDown) {
-    // Dynamic hover cursor for EV handle / stop dots in inspect mode
-    if (uiState.mode === 'inspect') {
-      let cursor = 'cursor-grab';
-      if (uiState.selected?.kind === 'shaft') {
-        const selSh = world.shafts.find((s) => s.id === uiState.selected.id);
-        if (selSh && renderer.hitTestShaftHandle(selSh, pos.sx, pos.sy)) {
-          cursor = 'cursor-ns';
-        } else if (selSh && renderer.hitTestShaftStopDot(world, selSh, pos.sx, pos.sy) !== null) {
-          cursor = 'cursor-pointer';
-        }
-      }
-      if (cursor === 'cursor-grab' && hitTest(pos.floor, pos.cell, false)) {
-        cursor = 'cursor-pointer';
-      }
-      canvas.className = cursor;
+document.addEventListener('pointerdown', e=>{
+  if (e.button !== 0) return;
+  const {pointerId:id,clientX:x,clientY:y,target} = e;
+  const fresh = !contacts.points.size;
+  contacts.down(id,x,y,target===canvas);
+  if (fresh) suppressClick = false;
+  if (target===canvas) canvas.setPointerCapture(id);
+  if (contacts.blocked) {
+    const canPinch = contacts.points.size===2 && !suppressClick;
+    suppressClick = true;
+    abortDrag();
+    const p=contacts.pair();
+    if (p && canPinch) {
+      pinch={...p,zoom:renderer.zoom,col:(p.x-renderer.cellToX(0))/renderer.cellW,
+        row:(renderer.floorToBottomY(1)-p.y)/renderer.floorH};
     }
     return;
   }
-
-  const dx = ev.clientX - uiState.dragStartX;
-  const dy = ev.clientY - uiState.dragStartY;
-  if (Math.hypot(dx, dy) > 6) {
-    uiState.movedDuringDrag = true;
-  }
-
-  if (uiState.pointerMode === 'shaft' && uiState.shaftDrag) {
-    uiState.shaftDrag.targetFloor = Math.max(1, Math.min(MAX_FLOOR, pos.floor));
+  if (target!==canvas) {
+    if (target.closest('.handle') && !target.closest('button,input,summary')) {
+      target.setPointerCapture(id);
+      drag={kind:'handle',x,y};
+    }
     return;
   }
+  const pos=renderer.screenToGrid(x,y);
+  drag={x,y,pos,left:renderer.scrollX,top:renderer.scrollY,kind:'pan'};
+  if (overlay==='place') {
+    drag.kind='place';
+    uiState.hover=pos;
+    if (['floor','lobby'].includes(uiState.buildTool)) {
+      uiState.rangeDrag={tool:uiState.buildTool,floor:pos.floor,startCell:pos.cell,curCell:pos.cell};
+    }
+  } else if (!overlay && uiState.selected?.kind==='shaft') {
+    const sh=world.shafts.find(s=>s.id===uiState.selected.id);
+    if (renderer.hitTestShaftHandle(sh,pos.sx,pos.sy)) {
+      drag.kind='shaft';
+      uiState.shaftDrag={shaftId:sh.id,targetFloor:Math.max(...sh.stops)};
+    }
+  }
+},true);
 
-  if (uiState.pointerMode === 'range' && uiState.rangeDrag) {
-    uiState.rangeDrag.curCell = Math.max(0, Math.min(GRID_WIDTH_CELLS - 1, pos.cell));
+document.addEventListener('pointermove',e=>{
+  const point=contacts.points.get(e.pointerId);
+  const {clientX:x,clientY:y}=e;
+  const pos=renderer.screenToGrid(x,y);
+  if (!point) {
+    if (!contacts.points.size && e.target===canvas && !uiState.pending && e.pointerType==='mouse') uiState.hover=pos;
     return;
   }
-
-  if (uiState.pointerMode === 'pan' && uiState.movedDuringDrag) {
-    renderer.scrollX = uiState.dragStartScrollX - dx;
-    renderer.scrollY = uiState.dragStartScrollY + dy;
+  Object.assign(point,{x,y});
+  if (contacts.blocked) {
+    const p=contacts.pair();
+    if (pinch && p) {
+      renderer.setZoom(pinch.zoom*p.distance/pinch.distance);
+      renderer.scrollX += renderer.cellToX(pinch.col)-p.x;
+      renderer.scrollY += p.y-renderer.floorToBottomY(1)+pinch.row*renderer.floorH;
+      renderer.clampScroll();
+      updateHud();
+    }
+    return;
+  }
+  if (!drag) return;
+  const dx=x-drag.x, dy=y-drag.y;
+  if (Math.hypot(dx,dy)>6) drag.moved=true;
+  if (!drag.moved) return;
+  if (drag.kind==='pan') {
+    renderer.scrollX=drag.left-dx;
+    renderer.scrollY=drag.top+dy;
     renderer.clampScroll();
+  } else if (drag.kind==='shaft') uiState.shaftDrag.targetFloor=pos.floor;
+  else if (drag.kind==='place') {
+    if (uiState.rangeDrag) uiState.rangeDrag.curCell=pos.cell;
+    uiState.hover=pos;
   }
-});
+},true);
 
-canvas.addEventListener('pointerup', (ev) => {
-  if (!uiState.pointerDown) return;
-  const pos = renderer.screenToGrid(ev.clientX, ev.clientY);
-  const pMode = uiState.pointerMode;
-  const wasDrag = uiState.movedDuringDrag;
-  const dragData = uiState.rangeDrag;
-  const shaftData = uiState.shaftDrag;
-
-  uiState.pointerDown = false;
-  uiState.pointerMode = null;
-  uiState.rangeDrag = null;
-  uiState.shaftDrag = null;
-  updateModeButtons();
-
-  if (pMode === 'shaft' && shaftData) {
-    const res = world.extendShaftToFloor(shaftData.shaftId, shaftData.targetFloor);
-    if (!res.ok) showBanner(res.error, 'error');
-    else if (!res.unchanged) showBanner(`EVの最上階を ${shaftData.targetFloor}F に変更しました`);
+function finishPointer(e) {
+  if (!contacts.points.has(e.pointerId)) return;
+  if (!contacts.end(e.pointerId,e.type!=='pointerup')) {
+    suppressClick=true;
+    abortDrag();
+    return;
+  }
+  if (!drag) return;
+  // Touch browsers can retarget click to a control just revealed by pointerup.
+  // Canvas actions run here, so their compatibility click must never activate a button.
+  suppressClick=true;
+  const {kind,moved,x,y}=drag;
+  const pos=renderer.screenToGrid(e.clientX,e.clientY);
+  const range=uiState.rangeDrag, shaft=uiState.shaftDrag;
+  abortDrag();
+  if (kind==='handle') {
+    const dy=e.clientY-y;
+    if (dy>=40 && dy>Math.abs(e.clientX-x)) closeSheet();
+  } else if (kind==='place') {
+    if (range) estimate({floor:range.floor,cell:range.startCell,end:moved && pos.cell!==range.startCell?pos.cell:undefined});
+    else estimate(pos);
+  } else if (kind==='shaft' && moved) {
+    const result=world.extendShaftToFloor(shaft.shaftId,shaft.targetFloor);
+    if (!result.ok) showBanner(result.error,'warn');
     renderAllPanels();
-    return;
+  } else if (kind==='pan' && !moved) tapCanvas(pos,e.pointerType!=='mouse');
+}
+for (const event of ['pointerup','pointercancel','lostpointercapture']) document.addEventListener(event,finishPointer,true);
+document.addEventListener('click',e=>{
+  if (suppressClick && (e.detail || e.pointerType)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
   }
-
-  if (pMode === 'range' && dragData) {
-    if (wasDrag && dragData.curCell !== dragData.startCell) {
-      const res = dragData.tool === 'lobby'
-        ? world.placeLobbyRange(dragData.floor, dragData.startCell, dragData.curCell)
-        : world.placeFloorRange(dragData.floor, dragData.startCell, dragData.curCell);
-      if (!res.ok) showBanner(res.error, 'error');
-      else {
-        const label = dragData.tool === 'lobby' ? 'ロビー' : 'フロア';
-        showBanner(`${label}を ${res.cells.length}セル敷設しました（${formatMoney(res.cost)}）`);
-        renderAllPanels();
-      }
-      return;
-    }
-    // Short click with floor/lobby -> default width placement
-    handleCanvasClick(dragData.floor, dragData.startCell, pos.sx, pos.sy);
-    return;
-  }
-
-  if (!wasDrag) {
-    handleCanvasClick(pos.floor, pos.cell, pos.sx, pos.sy);
-  }
-});
-
-canvas.addEventListener('pointerleave', () => {
-  if (!uiState.pointerDown) {
-    uiState.hover = null;
-    uiState.demolishPreview = '';
-  }
+},true);
+canvas.onpointerleave=()=>{ if (!drag && !uiState.pending) uiState.hover=null; };
+window.addEventListener('resize',()=>{
+  if (contacts.points.size) contacts.blocked=suppressClick=true;
+  abortDrag();
+  syncPanels();
+  renderer.resize();
+  const s=uiState.selected;
+  if (!s) return;
+  const obj=[...world.units,...world.links,...world.shafts].find(it=>it.id===s.id);
+  if (obj) centerTarget(obj.x, obj.floor ?? obj.fromFloor ?? selectedFloor);
 });
 
 canvas.addEventListener('wheel', (ev) => {
@@ -1056,24 +1164,18 @@ canvas.addEventListener('wheel', (ev) => {
 
 // Keyboard shortcuts
 window.addEventListener('keydown', (ev) => {
+  if (dialog.open || (ev.code==='Space' && ev.target.tagName==='BUTTON' && ev.target.matches(':focus-visible'))) return;
   if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT') return;
   if (ev.code === 'Space') {
     ev.preventDefault();
     uiState.speed = uiState.speed === 0 ? 1 : 0;
     document.querySelectorAll('.speed-btn').forEach((b) => b.classList.toggle('active', Number(b.dataset.speed) === uiState.speed));
   } else if (ev.key === 'Escape') {
-    if (uiState.menuOpen) {
-      uiState.menuOpen = false;
-      updateModeButtons();
-    } else if (uiState.mode !== 'inspect') {
-      setMode('inspect');
-    } else if (uiState.sheetMode) {
-      closeSheet();
-    }
+    closeSheet();
   } else if (ev.key === 'b' || ev.key === 'B') {
-    setMode('build');
+    openPanel('tray');
   } else if (ev.key === 'd' || ev.key === 'D') {
-    setMode('demolish');
+    openPanel('remove');
   } else if (ev.key === '+' || ev.key === '=') {
     renderer.setZoom(renderer.zoom + 0.15);
     updateHud();
@@ -1107,9 +1209,11 @@ function tick(now) {
     uiAccum = 0;
     world.refreshValuation();
     updateHud();
-    if (uiState.sheetMode === 'finance') renderFinanceSheet();
-    else if (uiState.sheetMode === 'inspect' && uiState.selected && document.activeElement?.id !== 'inp-ask') {
-      renderInspectSheet();
+    if (uiState.sheetMode && !dialog.open && !sheet.classList.contains('folded')) {
+      const next=content.cloneNode(false);
+      if (uiState.sheetMode==='finance') renderFinanceSheet(next);
+      else renderInspectSheet(next);
+      patchLive(content,next);
     }
   }
 
