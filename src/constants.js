@@ -79,14 +79,14 @@ export const GRADE_PARAMS = Object.freeze({
 // Sizes S/M/L
 export const SIZE_PARAMS = Object.freeze({
   office: {
-    S: { width: 3, pax: 6, mult: 1.0 },
-    M: { width: 5, pax: 10, mult: 1.6 },
-    L: { width: 6, pax: 12, mult: 2.0 },
+    S: { width: 3, pax: 12, mult: 1.0 },
+    M: { width: 5, pax: 20, mult: 1.6 },
+    L: { width: 6, pax: 24, mult: 2.0 },
   },
   shop: {
-    S: { width: 4, pax: 24, mult: 1.0 },
-    M: { width: 6, pax: 36, mult: 1.5 },
-    L: { width: 8, pax: 48, mult: 2.0 },
+    S: { width: 4, pax: 48, mult: 1.0 },
+    M: { width: 6, pax: 72, mult: 1.5 },
+    L: { width: 8, pax: 96, mult: 2.0 },
   },
   hotel: {
     S: { width: 3, pax: 2, mult: 1.0 },

@@ -24,9 +24,17 @@ for (const [name,create] of [['starter',createStarterTower],['sample',createSamp
     }
   });
 }
-test('T5a reject split passenger, duplicate, missing, allow historical references',()=>{
+function sampleWithPassenger() {
   const w=createSample21Tower();
-  w.step(3600);
+  for(let i=0;i<3600;i++) {
+    w.step(2);
+    if(w.shafts.some(s=>s.onboard.length)) return w;
+  }
+  assert.fail('No passenger boarded during the morning rush');
+}
+
+test('T5a reject split passenger, duplicate, missing, allow historical references',()=>{
+  const w=sampleWithPassenger();
   const s=w.shafts.find(s=>s.onboard.length);
   const a=s.onboard[0].ag;
   s.onboard[0].ag=structuredClone(a);
@@ -45,7 +53,7 @@ test('T5a reject split passenger, duplicate, missing, allow historical reference
   assert.throws(()=>restore(bad));
 });
 test('T5a reject malformed coordinates, passenger destination and view',()=>{
-  const w=createSample21Tower();w.step(3600);
+  const w=sampleWithPassenger();
   const a=w.agents[0],x=a.x;
   a.x=-1;assert.throws(()=>capture(w));a.x=x;
   const passenger=w.shafts.find(s=>s.onboard.length).onboard[0];
